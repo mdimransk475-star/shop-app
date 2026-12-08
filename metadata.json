@@ -1,0 +1,8 @@
+{
+  "name": "Village Parchi",
+  "description": "Mobile-first 1 km local village delivery app with shopkeeper self-onboarding, per-shop PIN access, 12-digit WhatsApp ordering, Bengali & English support, and local parchi history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
