@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Car,
   ClipboardList,
   Grid2x2,
   Home,
@@ -9,6 +10,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { AdminDashboardScreen } from './components/AdminDashboardScreen';
+import { formatSelectedLocationLabel } from './components/AreaSelectorControl';
 import { CartDrawer } from './components/CartDrawer';
 import { CategoriesScreen } from './components/CategoriesScreen';
 import { CheckoutScreen } from './components/CheckoutScreen';
@@ -19,8 +21,16 @@ import { ProductDetailModal } from './components/ProductDetailModal';
 import { ProfileScreen } from './components/ProfileScreen';
 import { ShopScreen } from './components/ShopScreen';
 import { ShopkeeperScreen } from './components/ShopkeeperScreen';
+import { DriverPortalScreen } from './components/transport/DriverPortalScreen';
+import { TransportBookingScreen } from './components/transport/TransportBookingScreen';
 import { VillageLogo } from './components/VillageLogo';
-import { STORAGE_KEYS } from './config/appConfig';
+import {
+  DEFAULT_AREAS,
+  DEFAULT_DISTRICTS,
+  DEFAULT_TRANSPORT_SETTINGS,
+  DEFAULT_VEHICLE_CATEGORIES,
+  STORAGE_KEYS,
+} from './config/appConfig';
 import {
   APP_ADMIN_EMAIL,
   auth,
@@ -36,21 +46,33 @@ import {
   createShopInFirestore,
   deleteProductInFirestore,
   deleteShopInFirestore,
+  getUserSelectedLocationFromFirestore,
   publishHomepageConfigInFirestore,
   revertHomepageDraftInFirestore,
   sanitizeId,
+  saveUserSelectedLocationInFirestore,
+  seedDefaultLocationsInFirestore,
   subscribeAllMarketplaceProducts,
+  subscribeAreas,
   subscribeCategories,
+  subscribeDistricts,
   subscribePublishedHomepageConfig,
   subscribeShopProducts,
   subscribeShops,
+  subscribeShopsByLocation,
   updateProductInFirestore,
   updateShopDetailsInFirestore,
   upsertUserProfileInFirestore,
 } from './services/firestoreService';
 import { deleteShopPhotoFromStorage } from './services/storageService';
 import {
+  subscribeApprovedOnlineVehicles,
+  subscribeTransportSettings,
+  subscribeVehicleCategories,
+} from './services/transportService';
+import {
   Category,
+  DriverVehicle,
   HomepageConfig,
   Language,
   MarketplaceCategory,
@@ -58,15 +80,23 @@ import {
   ProductItem,
   RadiusMetersOption,
   Screen,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
+  TransportSettings,
+  UserSelectedLocation,
+  VehicleCategory,
 } from './types/parchi';
 import {
+  doesShopMatchLocation,
   getCartStats,
   isShopOpenForOrders,
   isValidIndian12DigitWhatsApp,
+  loadSelectedLocation,
   loadShops,
   loadUnlockedShops,
   normalizeIndianWhatsApp,
+  saveSelectedLocation,
   saveShops,
   saveUnlockedShops,
 } from './utils/helpers';
@@ -87,6 +117,9 @@ export interface SyncLocalResult {
 export default function App() {
   const [localShops, setLocalShops] = useState<Shop[]>(() => loadShops());
   const [firestoreShops, setFirestoreShops] = useState<Shop[]>([]);
+  const [locationFirestoreShops, setLocationFirestoreShops] = useState<Shop[]>(
+    []
+  );
   const [marketplaceProducts, setMarketplaceProducts] = useState<ProductItem[]>(
     []
   );
@@ -94,6 +127,11 @@ export default function App() {
     Record<string, ProductItem[]>
   >({});
   const [categories, setCategories] = useState<MarketplaceCategory[]>([]);
+  const [remoteDistricts, setRemoteDistricts] = useState<ServiceDistrict[]>([]);
+  const [remoteAreas, setRemoteAreas] = useState<ServiceArea[]>([]);
+  const [districtsServerEmpty, setDistrictsServerEmpty] = useState(false);
+  const [areasServerEmpty, setAreasServerEmpty] = useState(false);
+  const autoSeedTriggeredRef = useRef(false);
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -101,6 +139,8 @@ export default function App() {
   const [lang, setLang] = useState<Language>(() =>
     localStorage.getItem(STORAGE_KEYS.LANG) === 'bn' ? 'bn' : 'en'
   );
+  const [selectedLocation, setSelectedLocation] =
+    useState<UserSelectedLocation>(() => loadSelectedLocation());
   const [villageLocation, setVillageLocation] = useState<string>(
     () => localStorage.getItem(STORAGE_KEYS.VILLAGE_LOCATION) || ''
   );
@@ -144,15 +184,50 @@ export default function App() {
     useState<HomepageConfig | null>(null);
   const [previewActionBusy, setPreviewActionBusy] = useState(false);
 
+  // Google Maps quota-exceeded flag + Transport real-time state
+  const [mapQuotaExceeded, setMapQuotaExceeded] = useState(false);
+  const [transportSettings, setTransportSettings] = useState<TransportSettings>(
+    DEFAULT_TRANSPORT_SETTINGS
+  );
+  const [vehicleCategories, setVehicleCategories] = useState<VehicleCategory[]>(
+    DEFAULT_VEHICLE_CATEGORIES
+  );
+  const [availableVehicles, setAvailableVehicles] = useState<DriverVehicle[]>(
+    []
+  );
+  const [rideInitialCategoryId, setRideInitialCategoryId] = useState<
+    string | null
+  >(null);
+  const [rideInitialSubTab, setRideInitialSubTab] = useState<
+    'book' | 'history'
+  >('book');
+
   const tr = getTranslator(lang);
 
-  // Firebase Auth listener + Admin check + Profile sync
+  // Listen for Google Maps daily demo quota exhaustion
+  useEffect(() => {
+    const onQuota = () => setMapQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
+
+  // Firebase Auth listener + Admin check + Profile & saved location sync
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
       if (user) {
         void checkIsAdminUser(user).then((flag) => setIsAdmin(flag));
         void upsertUserProfileInFirestore(user);
+        if (!localStorage.getItem(STORAGE_KEYS.SELECTED_LOCATION)) {
+          void getUserSelectedLocationFromFirestore(user.uid).then(
+            (cloudLoc) => {
+              if (cloudLoc) {
+                setSelectedLocation(cloudLoc);
+                saveSelectedLocation(cloudLoc);
+              }
+            }
+          );
+        }
         if (!isPrimaryAdminUser(user)) {
           setPreviewHomepageConfig(null);
         }
@@ -165,6 +240,59 @@ export default function App() {
     return unsubscribe;
   }, []);
 
+  // Real-time Districts & Service Areas subscriptions
+  useEffect(() => {
+    const unsubDist = subscribeDistricts(
+      (list, fromServerEmpty) => {
+        setRemoteDistricts(list);
+        setDistrictsServerEmpty(fromServerEmpty);
+      },
+      (err) => {
+        console.warn('Districts subscription warning:', err.message);
+      }
+    );
+    const unsubAreas = subscribeAreas(
+      (list, fromServerEmpty) => {
+        setRemoteAreas(list);
+        setAreasServerEmpty(fromServerEmpty);
+      },
+      (err) => {
+        console.warn('Areas subscription warning:', err.message);
+      }
+    );
+    return () => {
+      unsubDist();
+      unsubAreas();
+    };
+  }, []);
+
+  const effectiveDistricts = useMemo(
+    () => (remoteDistricts.length > 0 ? remoteDistricts : DEFAULT_DISTRICTS),
+    [remoteDistricts]
+  );
+
+  const effectiveAreas = useMemo(
+    () => (remoteAreas.length > 0 ? remoteAreas : DEFAULT_AREAS),
+    [remoteAreas]
+  );
+
+  const hasRemoteLocations =
+    remoteDistricts.length > 0 && remoteAreas.length > 0;
+
+  // Automatically initialize default West Bengal districts & areas in Firestore once when an Admin signs in
+  useEffect(() => {
+    if (
+      isAdmin &&
+      (districtsServerEmpty || areasServerEmpty) &&
+      !autoSeedTriggeredRef.current
+    ) {
+      autoSeedTriggeredRef.current = true;
+      void seedDefaultLocationsInFirestore().catch((err) => {
+        console.warn('Could not auto-seed default locations:', err);
+      });
+    }
+  }, [isAdmin, districtsServerEmpty, areasServerEmpty]);
+
   // Real-time published homepage configuration listener (visible to all customers)
   useEffect(() => {
     const unsubscribe = subscribePublishedHomepageConfig((cfg) => {
@@ -173,7 +301,19 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Real-time Firestore shops listener (public storefront visible on every device)
+  // Real-time Transport settings, vehicle categories & approved online vehicles
+  useEffect(() => {
+    const unsubSettings = subscribeTransportSettings(setTransportSettings);
+    const unsubCats = subscribeVehicleCategories(setVehicleCategories);
+    const unsubVehicles = subscribeApprovedOnlineVehicles(setAvailableVehicles);
+    return () => {
+      unsubSettings();
+      unsubCats();
+      unsubVehicles();
+    };
+  }, []);
+
+  // Real-time Firestore shops listener (full catalog for Shopkeeper, Admin & Orders)
   useEffect(() => {
     const unsubscribe = subscribeShops(
       (remoteShops) => {
@@ -186,6 +326,21 @@ export default function App() {
     );
     return unsubscribe;
   }, [lang]);
+
+  // Real-time Firestore location-filtered shops query for Customer Storefront
+  useEffect(() => {
+    const unsubscribe = subscribeShopsByLocation(
+      selectedLocation.districtId,
+      selectedLocation.areaId,
+      (matched) => {
+        setLocationFirestoreShops(matched);
+      },
+      (err) => {
+        console.warn('Location-filtered shops warning:', err.message);
+      }
+    );
+    return unsubscribe;
+  }, [selectedLocation.districtId, selectedLocation.areaId]);
 
   // Real-time collectionGroup marketplace products listener for Home discovery & Search
   useEffect(() => {
@@ -278,6 +433,46 @@ export default function App() {
     return [...mergedRemote, ...localOnly];
   }, [firestoreShops, localShops, liveProductsByShop, marketplaceByShop]);
 
+  // Strictly location-scoped shop list for customer storefront (zero leak outside selected district/area)
+  const customerShops = useMemo<Shop[]>(() => {
+    const localById = new Map<string, Shop>();
+    for (const ls of localShops) {
+      localById.set(ls.id, ls);
+    }
+
+    const remoteIds = new Set<string>();
+    const mergedRemote: Shop[] = locationFirestoreShops
+      .filter((fs) => doesShopMatchLocation(fs, selectedLocation))
+      .map((fs) => {
+        remoteIds.add(fs.id);
+        const cached = localById.get(fs.id);
+        const liveItems = liveProductsByShop[fs.id];
+        const groupItems = marketplaceByShop.get(fs.id);
+        return {
+          ...fs,
+          pin: cached?.pin,
+          items: liveItems ?? groupItems ?? cached?.items ?? [],
+        };
+      });
+
+    const localOnly = localShops
+      .filter(
+        (ls) =>
+          !remoteIds.has(ls.id) &&
+          ls.source !== 'firestore' &&
+          doesShopMatchLocation(ls, selectedLocation)
+      )
+      .map((ls) => ({ ...ls, source: 'local' as const }));
+
+    return [...mergedRemote, ...localOnly];
+  }, [
+    locationFirestoreShops,
+    localShops,
+    liveProductsByShop,
+    marketplaceByShop,
+    selectedLocation,
+  ]);
+
   // Keep editorShopId pointing to a valid shop when shops load
   useEffect(() => {
     if (
@@ -309,6 +504,31 @@ export default function App() {
   function handleChangeVillageLocation(nextLoc: string) {
     setVillageLocation(nextLoc);
     localStorage.setItem(STORAGE_KEYS.VILLAGE_LOCATION, nextLoc);
+  }
+
+  function handleSelectLocation(nextLoc: UserSelectedLocation) {
+    setSelectedLocation(nextLoc);
+    saveSelectedLocation(nextLoc);
+    const label = formatSelectedLocationLabel(
+      nextLoc,
+      effectiveDistricts,
+      effectiveAreas,
+      lang
+    );
+    handleChangeVillageLocation(label);
+    if (currentUser) {
+      void saveUserSelectedLocationInFirestore(currentUser.uid, nextLoc);
+    }
+
+    if (activeShop && !doesShopMatchLocation(activeShop, nextLoc)) {
+      setActiveShopId(null);
+      setCart({});
+      setCustomParchi('');
+      setInspectedProduct(null);
+      if (screen === 'shop' || screen === 'checkout') {
+        setScreen('home');
+      }
+    }
   }
 
   function handleChangeRadiusMeters(nextRadius: RadiusMetersOption) {
@@ -517,6 +737,9 @@ export default function App() {
 
     try {
       setStorageError(null);
+      if (isAdmin && !hasRemoteLocations) {
+        await seedDefaultLocationsInFirestore();
+      }
       const savedId = await createShopInFirestore(newShop, pin, currentUser.uid);
       void upsertUserProfileInFirestore(currentUser, 'shopkeeper');
       const enriched: Shop = {
@@ -551,6 +774,9 @@ export default function App() {
       }
       try {
         setStorageError(null);
+        if (isAdmin && !hasRemoteLocations) {
+          await seedDefaultLocationsInFirestore();
+        }
         await updateShopDetailsInFirestore(updated, newPin);
         const nextLocal = localShops.some((s) => s.id === updated.id)
           ? localShops.map((s) =>
@@ -712,7 +938,11 @@ export default function App() {
       setStorageError(null);
       for (const ls of localOnlyShops) {
         const normalizedWa = normalizeIndianWhatsApp(ls.whatsapp);
-        if (!isValidIndian12DigitWhatsApp(normalizedWa)) {
+        if (
+          !isValidIndian12DigitWhatsApp(normalizedWa) ||
+          !ls.districtId ||
+          !ls.areaId
+        ) {
           skippedNames.push(ls.name || ls.id);
           continue;
         }
@@ -783,9 +1013,26 @@ export default function App() {
     setShopkeeperStartOnboarding(true);
   }
 
+  function handleOpenRides(
+    categoryId?: string,
+    subTab: 'book' | 'history' = 'book'
+  ) {
+    setRideInitialCategoryId(categoryId || null);
+    setRideInitialSubTab(subTab);
+    setScreen('rides');
+    window.scrollTo(0, 0);
+  }
+
+  function handleOpenDriverPortal() {
+    setScreen('driver');
+    window.scrollTo(0, 0);
+  }
+
   function handleBack() {
     if (screen === 'checkout') {
       setScreen('shop');
+    } else if (screen === 'driver') {
+      setScreen('rides');
     } else {
       setScreen('home');
     }
@@ -797,17 +1044,21 @@ export default function App() {
       ? `${tr.stripPrefix} · ${tr.stripCod}`
       : screen === 'categories'
         ? tr.categoriesSub
-        : screen === 'shop' && activeShop
-          ? `${translateCategory(lang, activeShop.category)} · ${activeShop.distanceMeters}m ${tr.away}`
-          : screen === 'checkout'
-            ? tr.checkoutSub
-            : screen === 'orders'
-              ? tr.ordersSub
-              : screen === 'profile'
-                ? tr.profileSub
-                : screen === 'admin'
-                  ? tr.adminSub
-                  : tr.shopkeeperSub;
+        : screen === 'rides'
+          ? tr.ridesSub
+          : screen === 'driver'
+            ? tr.driverPortalSub
+            : screen === 'shop' && activeShop
+              ? `${translateCategory(lang, activeShop.category)} · ${activeShop.distanceMeters}m ${tr.away}`
+              : screen === 'checkout'
+                ? tr.checkoutSub
+                : screen === 'orders'
+                  ? tr.ordersSub
+                  : screen === 'profile'
+                    ? tr.profileSub
+                    : screen === 'admin'
+                      ? tr.adminSub
+                      : tr.shopkeeperSub;
 
   const inspectedQty = inspectedProduct
     ? activeShopId ===
@@ -824,6 +1075,25 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen flex-col bg-[#f5f8f6] text-[#111c16] pb-16 md:pb-0">
+      {mapQuotaExceeded && (
+        <div
+          role="alert"
+          className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-semibold text-amber-950"
+        >
+          Map display paused — the preview&apos;s daily demo quota is full. Add
+          your own key in project Settings (from{' '}
+          <a
+            href="https://console.cloud.google.com/apis/credentials"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            Google Cloud Credentials
+          </a>
+          ) to continue mapping.
+        </div>
+      )}
+
       {/* Three-Zone Sticky Top Header */}
       <header className="sticky top-0 z-30 border-b border-stone-200/90 bg-white/95 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 md:grid md:h-16 md:grid-cols-[1fr_auto_1fr]">
@@ -848,7 +1118,7 @@ export default function App() {
               className="flex min-w-0 items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus:outline-none"
             >
               <VillageLogo className="h-8 w-8 shrink-0" />
-              <span className="font-display truncate max-w-[175px] sm:max-w-[230px] text-base font-bold tracking-tight text-[#14532d] sm:text-lg">
+              <span className="font-display truncate max-w-[140px] sm:max-w-[230px] text-base font-bold tracking-tight text-[#14532d] sm:text-lg">
                 {screen === 'shop' && activeShop
                   ? activeShop.name
                   : tr.brandName}
@@ -859,7 +1129,7 @@ export default function App() {
           {/* Zone 2: Centered Concise Nav Links (Desktop/Tablet) */}
           <nav
             aria-label="Primary navigation"
-            className="hidden md:flex items-center justify-center gap-6 text-sm font-semibold text-stone-600"
+            className="hidden md:flex items-center justify-center gap-5 text-sm font-semibold text-stone-600"
           >
             <button
               type="button"
@@ -882,6 +1152,17 @@ export default function App() {
               }`}
             >
               {tr.navCategories}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenRides(undefined, 'book')}
+              className={`whitespace-nowrap shrink-0 py-1 transition-colors hover:text-[#14532d] ${
+                screen === 'rides' || screen === 'driver'
+                  ? 'text-[#14532d] underline decoration-2 underline-offset-8'
+                  : ''
+              }`}
+            >
+              {tr.navRides}
             </button>
             <button
               type="button"
@@ -918,8 +1199,21 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Language Switch + Cart CTA */}
+          {/* Zone 3: Quick Rides (Mobile) + Language Switch + Cart CTA */}
           <div className="flex shrink-0 items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => handleOpenRides(undefined, 'book')}
+              className={`md:hidden inline-flex min-h-[32px] items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                screen === 'rides' || screen === 'driver'
+                  ? 'border-[#14532d] bg-[#14532d] text-white'
+                  : 'border-[#14532d]/25 bg-[#eef6f1] text-[#14532d]'
+              }`}
+            >
+              <Car className="h-3.5 w-3.5" />
+              <span>{tr.navRides}</span>
+            </button>
+
             <div
               className="inline-flex overflow-hidden rounded-xl border border-stone-200 bg-[#f5f8f6] p-0.5"
               role="group"
@@ -973,17 +1267,21 @@ export default function App() {
             <h1 className="font-display text-xl font-bold tracking-tight text-stone-900 sm:text-2xl">
               {screen === 'categories'
                 ? tr.categoriesTitle
-                : screen === 'shop' && activeShop
-                  ? activeShop.name
-                  : screen === 'checkout'
-                    ? tr.checkoutTitle
-                    : screen === 'orders'
-                      ? tr.ordersTitle
-                      : screen === 'profile'
-                        ? tr.profileTitle
-                        : screen === 'admin'
-                          ? tr.adminTitle
-                          : tr.selectYourShop}
+                : screen === 'rides'
+                  ? tr.ridesTitle
+                  : screen === 'driver'
+                    ? tr.driverPortalTitle
+                    : screen === 'shop' && activeShop
+                      ? activeShop.name
+                      : screen === 'checkout'
+                        ? tr.checkoutTitle
+                        : screen === 'orders'
+                          ? tr.ordersTitle
+                          : screen === 'profile'
+                            ? tr.profileTitle
+                            : screen === 'admin'
+                              ? tr.adminTitle
+                              : tr.selectYourShop}
             </h1>
             <p className="text-xs font-medium text-stone-500">
               {headerSubtitle}
@@ -1000,17 +1298,19 @@ export default function App() {
         {screen === 'home' && (
           <HomeScreen
             lang={lang}
-            shops={shops}
+            shops={customerShops}
             marketplaceProducts={marketplaceProducts}
             customCategories={categories}
             homepageConfig={publishedHomepageConfig}
             activeShopId={activeShopId}
             cart={cart}
             selectedCategory={selectedCategory}
-            villageLocation={villageLocation}
+            districts={effectiveDistricts}
+            areas={effectiveAreas}
+            selectedLocation={selectedLocation}
             radiusMeters={radiusMeters}
             orderMode={orderMode}
-            onChangeVillageLocation={handleChangeVillageLocation}
+            onSelectLocation={handleSelectLocation}
             onChangeRadiusMeters={handleChangeRadiusMeters}
             onChangeOrderMode={handleChangeOrderMode}
             onSelectCategory={setSelectedCategory}
@@ -1028,32 +1328,41 @@ export default function App() {
               const parent =
                 shop ||
                 (item.shopId
-                  ? shops.find((s) => s.id === item.shopId)
+                  ? customerShops.find((s) => s.id === item.shopId)
                   : undefined);
               setInspectedProduct({ item, shop: parent });
             }}
             onUpdateQty={handleUpdateProductQty}
             onBuyNow={handleBuyNow}
+            transportSettings={transportSettings}
+            vehicleCategories={vehicleCategories}
+            availableVehicles={availableVehicles}
+            onOpenRides={handleOpenRides}
+            onOpenDriverPortal={handleOpenDriverPortal}
           />
         )}
 
         {screen === 'categories' && (
           <CategoriesScreen
             lang={lang}
-            shops={shops}
+            shops={customerShops}
             marketplaceProducts={marketplaceProducts}
             customCategories={categories}
             selectedCategory={selectedCategory}
             radiusMeters={radiusMeters}
+            districts={effectiveDistricts}
+            areas={effectiveAreas}
+            selectedLocation={selectedLocation}
             activeShopId={activeShopId}
             cart={cart}
+            onSelectLocation={handleSelectLocation}
             onSelectCategory={setSelectedCategory}
             onOpenShop={handleOpenShop}
             onInspectProduct={(item, shop) => {
               const parent =
                 shop ||
                 (item.shopId
-                  ? shops.find((s) => s.id === item.shopId)
+                  ? customerShops.find((s) => s.id === item.shopId)
                   : undefined);
               setInspectedProduct({ item, shop: parent });
             }}
@@ -1117,10 +1426,14 @@ export default function App() {
             currentUser={currentUser}
             isAdmin={isAdmin}
             villageLocation={villageLocation}
+            districts={effectiveDistricts}
+            areas={effectiveAreas}
+            selectedLocation={selectedLocation}
             radiusMeters={radiusMeters}
             orderMode={orderMode}
             onChangeLanguage={handleChangeLanguage}
             onChangeVillageLocation={handleChangeVillageLocation}
+            onSelectLocation={handleSelectLocation}
             onChangeRadiusMeters={handleChangeRadiusMeters}
             onChangeOrderMode={handleChangeOrderMode}
             onSignInGoogle={handleSignInGoogle}
@@ -1129,6 +1442,8 @@ export default function App() {
               setScreen('orders');
               window.scrollTo(0, 0);
             }}
+            onOpenRides={(subTab) => handleOpenRides(undefined, subTab)}
+            onOpenDriverPortal={handleOpenDriverPortal}
             onOpenShopkeeper={() => handleOpenShopkeeper(false)}
             onOpenAdmin={() => {
               setScreen('admin');
@@ -1137,11 +1452,41 @@ export default function App() {
           />
         )}
 
+        {screen === 'rides' && (
+          <TransportBookingScreen
+            lang={lang}
+            currentUser={currentUser}
+            quotaExceeded={mapQuotaExceeded}
+            transportSettings={transportSettings}
+            vehicleCategories={vehicleCategories}
+            availableVehicles={availableVehicles}
+            initialCategoryId={rideInitialCategoryId}
+            initialSubTab={rideInitialSubTab}
+            onSignInGoogle={handleSignInGoogle}
+            onOpenDriverPortal={handleOpenDriverPortal}
+            onRequestConfirm={(req) => setConfirmState(req)}
+          />
+        )}
+
+        {screen === 'driver' && (
+          <DriverPortalScreen
+            lang={lang}
+            currentUser={currentUser}
+            vehicleCategories={vehicleCategories}
+            onSignInGoogle={handleSignInGoogle}
+            onRequestConfirm={(req) => setConfirmState(req)}
+          />
+        )}
+
         {screen === 'shopkeeper' && (
           <ShopkeeperScreen
             lang={lang}
             shops={shops}
             categories={categories}
+            districts={effectiveDistricts}
+            areas={effectiveAreas}
+            selectedLocation={selectedLocation}
+            hasRemoteLocations={hasRemoteLocations}
             unlockedShops={unlockedShops}
             editorShopId={editorShopId}
             initialShowOnboarding={shopkeeperStartOnboarding}
@@ -1243,17 +1588,19 @@ export default function App() {
 
                 <HomeScreen
                   lang={lang}
-                  shops={shops}
+                  shops={customerShops}
                   marketplaceProducts={marketplaceProducts}
                   customCategories={categories}
                   homepageConfig={previewHomepageConfig}
                   activeShopId={activeShopId}
                   cart={cart}
                   selectedCategory={selectedCategory}
-                  villageLocation={villageLocation}
+                  districts={effectiveDistricts}
+                  areas={effectiveAreas}
+                  selectedLocation={selectedLocation}
                   radiusMeters={radiusMeters}
                   orderMode={orderMode}
-                  onChangeVillageLocation={handleChangeVillageLocation}
+                  onSelectLocation={handleSelectLocation}
                   onChangeRadiusMeters={handleChangeRadiusMeters}
                   onChangeOrderMode={handleChangeOrderMode}
                   onSelectCategory={setSelectedCategory}
@@ -1279,12 +1626,23 @@ export default function App() {
                     const parent =
                       shop ||
                       (item.shopId
-                        ? shops.find((s) => s.id === item.shopId)
+                        ? customerShops.find((s) => s.id === item.shopId)
                         : undefined);
                     setInspectedProduct({ item, shop: parent });
                   }}
                   onUpdateQty={handleUpdateProductQty}
                   onBuyNow={handleBuyNow}
+                  transportSettings={transportSettings}
+                  vehicleCategories={vehicleCategories}
+                  availableVehicles={availableVehicles}
+                  onOpenRides={(categoryId, subTab) => {
+                    setPreviewHomepageConfig(null);
+                    handleOpenRides(categoryId, subTab);
+                  }}
+                  onOpenDriverPortal={() => {
+                    setPreviewHomepageConfig(null);
+                    handleOpenDriverPortal();
+                  }}
                 />
               </div>
             )}
@@ -1302,7 +1660,12 @@ export default function App() {
                 shops={shops}
                 marketplaceProducts={marketplaceProducts}
                 categories={categories}
+                districts={effectiveDistricts}
+                areas={effectiveAreas}
+                hasRemoteLocations={hasRemoteLocations}
                 publishedHomepageConfig={publishedHomepageConfig}
+                transportSettings={transportSettings}
+                vehicleCategories={vehicleCategories}
                 onOpenHomepagePreview={(draftCfg) => {
                   setPreviewHomepageConfig(draftCfg);
                   window.scrollTo(0, 0);

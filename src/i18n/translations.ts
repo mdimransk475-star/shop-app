@@ -1,4 +1,4 @@
-import { Category, Language, OrderStatus } from '../types/parchi';
+import { Category, Language, OrderStatus, RideBookingStatus } from '../types/parchi';
 
 export const TRANSLATIONS = {
   en: {
@@ -313,6 +313,47 @@ export const TRANSLATIONS = {
     homepageRevertBtn: 'Revert to Published',
     homepageExitPreviewBtn: 'Back to Editor',
     homepagePreviewNotice: 'LIVE DRAFT PREVIEW — Customers still see the published homepage until you click Publish Changes.',
+    navRides: 'Rides',
+    navDriver: 'Driver',
+    ridesTitle: 'Ride & Transport Booking',
+    ridesSub: 'Book Toto, Auto Rickshaw, Maruti/Car or Passenger Van across villages',
+    driverPortalTitle: 'Driver Partner Portal',
+    driverPortalSub: 'Verify your driving licence, register vehicle photos & accept ride requests',
+    serviceHubHeading: 'Choose Village Service',
+    serviceShoppingHeading: 'A. SHOPPING',
+    serviceShoppingSub: 'Local Kirana, fresh vegetables, dairy & medicine with Cash on Delivery',
+    serviceTransportHeading: 'B. RIDE & TRANSPORT',
+    serviceTransportSub: 'Doorstep village Toto, Auto, Maruti Car & Passenger Van booking',
+    bookRideBtn: 'Book Ride',
+    myRidesTab: 'My Rides',
+    newBookingTab: 'Book Vehicle',
+    adminTabTransport: 'Transport',
+    rideStatusRequested: 'Booking Requested',
+    rideStatusAccepted: 'Driver Accepted',
+    rideStatusArriving: 'Driver Arriving',
+    rideStatusStarted: 'Ride Started',
+    rideStatusCompleted: 'Ride Completed',
+    rideStatusCancelled: 'Booking Cancelled',
+    selectAreaModalTitle: 'Choose Your Area',
+    selectAreaModalSub: 'Only shops registered in your chosen district & area are shown.',
+    selectDistrictStep: '1. Select District',
+    selectVillageStep: '2. Select Village / Town / Local Area',
+    allAreasInDistrict: (dist: string) => `All areas in ${dist}`,
+    searchAreaPh: 'Search district, town or village...',
+    noAreasMatchSearch: 'No matching districts or villages found.',
+    showingShopsForArea: (area: string) => `Showing shops in ${area}`,
+    noShopsInSelectedAreaTitle: (area: string) => `No shops available in ${area} yet`,
+    noShopsInSelectedAreaGuide:
+      'Shops from other districts or areas are hidden. Switch your area to browse nearby stores, or register a shop in this area.',
+    changeAreaBtn: 'Change Area',
+    shopDistrictLabel: 'District *',
+    shopAreaLabel: 'Village / Town / Area *',
+    selectDistrictPh: 'Select district...',
+    selectAreaPh: 'Select village / area...',
+    errShopLocationRequired: 'Please select both a District and a Village / Local Area.',
+    legacyShopLocationMissing: 'Location missing: Please assign District & Village below so customers in your area can find this shop.',
+    locationsNotSyncedWarning: 'Service districts and villages are still initializing in Firestore. Please ask an admin to sign in or try again shortly.',
+    adminTabLocations: 'Locations',
   },
   bn: {
     brandName: 'Village Parchi',
@@ -626,6 +667,47 @@ export const TRANSLATIONS = {
     homepageRevertBtn: 'আগের অবস্থায় ফেরান',
     homepageExitPreviewBtn: 'এডিটরে ফিরুন',
     homepagePreviewNotice: 'লাইভ ড্রাফট প্রিভিউ — পাবলিশ না করা পর্যন্ত ক্রেতারা আগের হোমপেজই দেখবেন।',
+    navRides: 'রাইড',
+    navDriver: 'ড্রাইভার',
+    ridesTitle: 'রাইড ও ট্রান্সপোর্ট বুকিং',
+    ridesSub: 'গ্রামের টোটো, অটো রিকশা, মারুতি/গাড়ি বা প্যাসেঞ্জার ভ্যান বুক করুন',
+    driverPortalTitle: 'ড্রাইভার পার্টনার পোর্টাল',
+    driverPortalSub: 'লাইসেন্স যাচাই করুন, গাড়ির ছবি দিন ও রাইড রিকোয়েস্ট গ্রহণ করুন',
+    serviceHubHeading: 'গ্রাম্য পরিষেবা বেছে নিন',
+    serviceShoppingHeading: 'A. শপিং (কেনাকাটা)',
+    serviceShoppingSub: 'কাছের মুদিখানা, তাজা সবজি, দুধ ও ওষুধ — ক্যাশ অন ডেলিভারি',
+    serviceTransportHeading: 'B. রাইড ও ট্রান্সপোর্ট',
+    serviceTransportSub: 'দোরগোড়া থেকে টোটো, অটো, মারুতি গাড়ি ও প্যাসেঞ্জার ভ্যান বুকিং',
+    bookRideBtn: 'রাইড বুক করুন',
+    myRidesTab: 'আমার রাইড',
+    newBookingTab: 'গাড়ি বুক করুন',
+    adminTabTransport: 'ট্রান্সপোর্ট',
+    rideStatusRequested: 'বুকিং পাঠানো হয়েছে',
+    rideStatusAccepted: 'ড্রাইভার গ্রহণ করেছেন',
+    rideStatusArriving: 'ড্রাইভার আসছেন',
+    rideStatusStarted: 'রাইড শুরু হয়েছে',
+    rideStatusCompleted: 'রাইড সম্পন্ন',
+    rideStatusCancelled: 'বুকিং বাতিল',
+    selectAreaModalTitle: 'আপনার এলাকা বেছে নিন',
+    selectAreaModalSub: 'শুধুমাত্র আপনার নির্বাচিত জেলা ও এলাকার দোকানগুলোই দেখাবে।',
+    selectDistrictStep: '১. জেলা নির্বাচন করুন',
+    selectVillageStep: '২. গ্রাম / শহর / এলাকা নির্বাচন করুন',
+    allAreasInDistrict: (dist: string) => `${dist}-এর সব এলাকা`,
+    searchAreaPh: 'জেলা, শহর বা গ্রাম খুঁজুন...',
+    noAreasMatchSearch: 'কোনো জেলা বা গ্রাম পাওয়া যায়নি।',
+    showingShopsForArea: (area: string) => `${area} এলাকার দোকানসমূহ`,
+    noShopsInSelectedAreaTitle: (area: string) => `${area} এলাকায় এখনও কোনো দোকান নেই`,
+    noShopsInSelectedAreaGuide:
+      'অন্যান্য জেলা বা এলাকার দোকান লুকানো আছে। দোকান দেখতে এলাকা পরিবর্তন করুন অথবা এই এলাকায় আপনার দোকান যোগ করুন।',
+    changeAreaBtn: 'এলাকা বদলান',
+    shopDistrictLabel: 'জেলা *',
+    shopAreaLabel: 'গ্রাম / শহর / এলাকা *',
+    selectDistrictPh: 'জেলা বেছে নিন...',
+    selectAreaPh: 'গ্রাম / এলাকা বেছে নিন...',
+    errShopLocationRequired: 'অনুগ্রহ করে জেলা এবং গ্রাম / এলাকা উভয়ই নির্বাচন করুন।',
+    legacyShopLocationMissing: 'এলাকা যুক্ত নেই: আপনার এলাকার ক্রেতাদের কাছে দোকানটি দেখাতে নিচে জেলা ও গ্রাম নির্বাচন করে সেভ করুন।',
+    locationsNotSyncedWarning: 'জেলা ও গ্রামের তালিকা এখনও Firestore-এ চালু হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন অথবা অ্যাডমিনের সাথে যোগাযোগ করুন।',
+    adminTabLocations: 'এলাকাসমূহ',
   },
 } as const;
 
@@ -670,5 +752,27 @@ export function translateOrderStatus(
     case 'placed':
     default:
       return tr.statusPlaced;
+  }
+}
+
+export function translateRideStatus(
+  lang: Language,
+  status: RideBookingStatus | undefined
+): string {
+  const tr = getTranslator(lang);
+  switch (status) {
+    case 'accepted':
+      return tr.rideStatusAccepted;
+    case 'arriving':
+      return tr.rideStatusArriving;
+    case 'started':
+      return tr.rideStatusStarted;
+    case 'completed':
+      return tr.rideStatusCompleted;
+    case 'cancelled':
+      return tr.rideStatusCancelled;
+    case 'requested':
+    default:
+      return tr.rideStatusRequested;
   }
 }

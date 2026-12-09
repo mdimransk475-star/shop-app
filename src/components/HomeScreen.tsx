@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Car,
   Check,
   Grid2x2,
   MapPin,
   Megaphone,
   Plus,
   Search,
+  ShoppingBag,
   Sparkles,
   Store,
   Tag,
@@ -15,12 +17,15 @@ import {
 } from 'lucide-react';
 import {
   CATEGORIES,
+  DEFAULT_TRANSPORT_SETTINGS,
+  DEFAULT_VEHICLE_CATEGORIES,
   HERO_BANNER_IMAGE,
   SHOP_CATEGORY_IMAGES,
 } from '../config/appConfig';
 import { getTranslator, translateCategory } from '../i18n/translations';
 import {
   Category,
+  DriverVehicle,
   HomepageConfig,
   HomepageCtaTarget,
   HomepageSectionConfig,
@@ -29,9 +34,15 @@ import {
   OrderMode,
   ProductItem,
   RadiusMetersOption,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
+  TransportSettings,
+  UserSelectedLocation,
+  VehicleCategory,
 } from '../types/parchi';
 import {
+  doesShopMatchLocation,
   getDiscountPercent,
   isShopOpenForOrders,
   isShopVisibleToCustomers,
@@ -40,6 +51,10 @@ import {
   createDefaultHomepageConfig,
   isItemWithinSchedule,
 } from '../utils/homepageConfig';
+import {
+  AreaSelectorControl,
+  formatSelectedLocationLabel,
+} from './AreaSelectorControl';
 import { ProductCard } from './ProductCard';
 import { ShopCard } from './ShopCard';
 
@@ -52,10 +67,12 @@ interface HomeScreenProps {
   activeShopId: string | null;
   cart: Record<string, number>;
   selectedCategory: Category;
-  villageLocation: string;
+  districts: ServiceDistrict[];
+  areas: ServiceArea[];
+  selectedLocation: UserSelectedLocation;
   radiusMeters: RadiusMetersOption;
   orderMode: OrderMode;
-  onChangeVillageLocation: (next: string) => void;
+  onSelectLocation: (next: UserSelectedLocation) => void;
   onChangeRadiusMeters: (next: RadiusMetersOption) => void;
   onChangeOrderMode: (mode: OrderMode) => void;
   onSelectCategory: (cat: Category) => void;
@@ -66,6 +83,11 @@ interface HomeScreenProps {
   onInspectProduct: (item: ProductItem, shop?: Shop) => void;
   onUpdateQty: (item: ProductItem, delta: number, shop?: Shop) => void;
   onBuyNow: (item: ProductItem, shop?: Shop) => void;
+  transportSettings?: TransportSettings;
+  vehicleCategories?: VehicleCategory[];
+  availableVehicles?: DriverVehicle[];
+  onOpenRides?: (categoryId?: string, subTab?: 'book' | 'history') => void;
+  onOpenDriverPortal?: () => void;
 }
 
 export function HomeScreen({
@@ -77,10 +99,12 @@ export function HomeScreen({
   activeShopId,
   cart,
   selectedCategory,
-  villageLocation,
+  districts,
+  areas,
+  selectedLocation,
   radiusMeters,
   orderMode,
-  onChangeVillageLocation,
+  onSelectLocation,
   onChangeRadiusMeters,
   onChangeOrderMode,
   onSelectCategory,
@@ -91,11 +115,22 @@ export function HomeScreen({
   onInspectProduct,
   onUpdateQty,
   onBuyNow,
+  transportSettings,
+  vehicleCategories,
+  availableVehicles = [],
+  onOpenRides,
+  onOpenDriverPortal,
 }: HomeScreenProps) {
   const tr = getTranslator(lang);
   const [searchQuery, setSearchQuery] = useState('');
-  const [editingLocation, setEditingLocation] = useState(false);
-  const [draftLocation, setDraftLocation] = useState(villageLocation);
+  const [areaModalOpen, setAreaModalOpen] = useState(false);
+
+  const selectedAreaLabel = formatSelectedLocationLabel(
+    selectedLocation,
+    districts,
+    areas,
+    lang
+  );
 
   const cfg = useMemo(
     () => homepageConfig || createDefaultHomepageConfig('homepage_published'),
@@ -126,6 +161,14 @@ export function HomeScreen({
       onOpenShopkeeper(true);
       return;
     }
+    if (target === 'rides' && onOpenRides) {
+      onOpenRides(undefined, 'book');
+      return;
+    }
+    if (target === 'driver' && onOpenDriverPortal) {
+      onOpenDriverPortal();
+      return;
+    }
     if (target === 'offers') {
       document
         .getElementById('special-offers-section')
@@ -147,6 +190,7 @@ export function HomeScreen({
 
     return shops
       .filter((s) => {
+        if (!doesShopMatchLocation(s, selectedLocation)) return false;
         if (Number(s.distanceMeters) > radiusMeters) return false;
         if (!isShopVisibleToCustomers(s)) return false;
         if (hiddenSet.has(s.id)) return false;
@@ -165,6 +209,7 @@ export function HomeScreen({
       });
   }, [
     shops,
+    selectedLocation,
     radiusMeters,
     cfg.hiddenShopIds,
     cfg.visibleShopIds,
@@ -224,6 +269,8 @@ export function HomeScreen({
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.category.toLowerCase().includes(q) ||
+        (s.areaName || '').toLowerCase().includes(q) ||
+        (s.districtName || '').toLowerCase().includes(q) ||
         (s.landmark || '').toLowerCase().includes(q) ||
         (s.description || '').toLowerCase().includes(q)
     );
@@ -351,14 +398,6 @@ export function HomeScreen({
       .slice(0, maxItems);
   }
 
-  function saveLocationInline() {
-    const trimmed = draftLocation.trim();
-    if (trimmed) {
-      onChangeVillageLocation(trimmed);
-    }
-    setEditingLocation(false);
-  }
-
   function renderProductGrid(items: ProductItem[], prefix: string) {
     return (
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4">
@@ -389,113 +428,51 @@ export function HomeScreen({
   }
 
   function renderLocationSearchSection() {
-    const showLoc = cfg.features.showLocationSelector;
     const showRad = cfg.features.showRadiusSelector;
     const showSearch = cfg.features.showGlobalSearch;
-    if (!showLoc && !showRad && !showSearch) return null;
+    if (!showRad && !showSearch) return null;
 
     return (
       <section
         key="sec-location-search"
         className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5"
       >
-        {(showLoc || showRad) && (
-          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-            {showLoc && (
-              <div className="min-w-0 flex-1">
-                {!editingLocation ? (
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
-                      <MapPin className="h-5 w-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-[11px] font-semibold text-stone-500">
-                        {tr.deliveringToLabel}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-extrabold text-stone-900">
-                          {villageLocation || tr.defaultLocationName}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDraftLocation(
-                              villageLocation || tr.defaultLocationName
-                            );
-                            setEditingLocation(true);
-                          }}
-                          className="text-xs font-bold text-[#14532d] hover:underline whitespace-nowrap"
-                        >
-                          {tr.changeLocationBtn}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={draftLocation}
-                      onChange={(e) => setDraftLocation(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') saveLocationInline();
-                      }}
-                      placeholder={tr.locationPlaceholder}
-                      className="min-h-[42px] flex-1 min-w-[180px] rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={saveLocationInline}
-                      className="inline-flex min-h-[42px] items-center gap-1 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>{tr.saveLocationBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingLocation(false)}
-                      className="min-h-[42px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-600 hover:bg-stone-50"
-                    >
-                      {tr.cancel}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {showRad && (
-              <div
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-stone-200 bg-[#f5f8f6] p-1"
-                role="group"
-                aria-label={tr.radiusLabel}
-              >
-                {(
-                  [
-                    [500, tr.radiusWithin500],
-                    [1000, tr.radiusWithin1km],
-                    [2000, tr.radiusWithin2km],
-                  ] as [RadiusMetersOption, string][]
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => onChangeRadiusMeters(val)}
-                    className={`min-h-[34px] rounded-lg px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                      radiusMeters === val
-                        ? 'bg-[#14532d] text-white shadow-xs'
-                        : 'text-stone-600 hover:text-stone-900'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
+        {showRad && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <p className="text-xs font-semibold text-stone-600">
+              {tr.showingShopsForArea(selectedAreaLabel)}
+            </p>
+            <div
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-stone-200 bg-[#f5f8f6] p-1"
+              role="group"
+              aria-label={tr.radiusLabel}
+            >
+              {(
+                [
+                  [500, tr.radiusWithin500],
+                  [1000, tr.radiusWithin1km],
+                  [2000, tr.radiusWithin2km],
+                ] as [RadiusMetersOption, string][]
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => onChangeRadiusMeters(val)}
+                  className={`min-h-[34px] rounded-lg px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                    radiusMeters === val
+                      ? 'bg-[#14532d] text-white shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
         {showSearch && (
-          <div className={showLoc || showRad ? 'relative mt-3.5' : 'relative'}>
+          <div className={showRad ? 'relative mt-3.5' : 'relative'}>
             <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-[#14532d]/70" />
             <input
               type="search"
@@ -522,64 +499,46 @@ export function HomeScreen({
   }
 
   function renderEmptyShopNotice() {
-    if (shops.length === 0) {
-      return (
-        <div
-          key="empty-no-shops"
-          className="mx-auto max-w-xl rounded-3xl border border-stone-200 bg-white p-8 text-center shadow-xs"
-        >
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#eef6f1] text-[#14532d]">
-            <Store className="h-6 w-6" />
-          </div>
-          <h2 className="font-display text-lg font-bold text-stone-900">
-            {tr.noShopsTitle}
-          </h2>
-          <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-stone-600">
-            {tr.noShopsGuide}
-          </p>
-          <button
-            type="button"
-            onClick={() => onOpenShopkeeper(true)}
-            className="mt-5 inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[#14532d] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0f4022] whitespace-nowrap"
-          >
-            <Plus className="h-4 w-4" />
-            <span>{tr.noShopsCta}</span>
-          </button>
-        </div>
-      );
-    }
-
     if (allNearby.length === 0) {
       return (
         <div
-          key="empty-no-nearby"
+          key="empty-no-area-shops"
           className="mx-auto max-w-xl rounded-3xl border border-stone-200 bg-white p-8 text-center shadow-xs"
         >
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-700">
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#eef6f1] text-[#14532d]">
             <MapPin className="h-6 w-6" />
           </div>
           <h2 className="font-display text-lg font-bold text-stone-900">
-            {tr.noShopsWithin1kmTitle}
+            {tr.noShopsInSelectedAreaTitle(selectedAreaLabel)}
           </h2>
           <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-stone-600">
-            {tr.noShopsWithin1kmGuide}
+            {tr.noShopsInSelectedAreaGuide}
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2.5">
-            {radiusMeters < 2000 && (
+            <button
+              type="button"
+              onClick={() => setAreaModalOpen(true)}
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#14532d] px-5 text-sm font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
+            >
+              <MapPin className="h-4 w-4" />
+              <span>{tr.changeAreaBtn}</span>
+            </button>
+            {shops.length > 0 && radiusMeters < 2000 && (
               <button
                 type="button"
                 onClick={() => onChangeRadiusMeters(2000)}
-                className="min-h-[44px] rounded-xl border border-[#14532d] bg-white px-5 text-sm font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                className="min-h-[44px] rounded-xl border border-[#14532d] bg-white px-5 text-sm font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
               >
                 {tr.radiusWithin2km}
               </button>
             )}
             <button
               type="button"
-              onClick={() => onOpenShopkeeper(false)}
-              className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#14532d] px-5 text-sm font-semibold text-white hover:bg-[#0f4022]"
+              onClick={() => onOpenShopkeeper(true)}
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-5 text-sm font-semibold text-stone-800 hover:bg-stone-50 whitespace-nowrap"
             >
-              {tr.shopkeeperMode}
+              <Plus className="h-4 w-4" />
+              <span>{tr.addNewShopBtn}</span>
             </button>
           </div>
         </div>
@@ -1115,6 +1074,170 @@ export function HomeScreen({
           );
         }
 
+        case 'transport_hub': {
+          if (cfg.features.showTransportHub === false) return null;
+          const tSettings = transportSettings || DEFAULT_TRANSPORT_SETTINGS;
+          const activeCats = (vehicleCategories || DEFAULT_VEHICLE_CATEGORIES)
+            .filter((c) => c.enabled)
+            .sort((a, b) => a.sortOrder - b.sortOrder);
+
+          return (
+            <section key={sec.id} className="space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-display text-lg font-bold tracking-tight text-stone-900 sm:text-xl">
+                  {pickLang(sec.title, sec.titleBn, tr.serviceHubHeading)}
+                </h2>
+              </div>
+
+              {/* Dual Service Separation: A. Shopping & B. Ride & Transport */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                {/* A. SHOPPING CARD */}
+                <div className="flex flex-col justify-between rounded-3xl border border-stone-200/90 bg-white p-5 shadow-[0_2px_10px_rgba(17,28,22,0.04)] lg:col-span-5">
+                  <div>
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#eef6f1] text-[#14532d]">
+                        <ShoppingBag className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="font-display text-base font-bold text-stone-900">
+                          {tr.serviceShoppingHeading}
+                        </h3>
+                        <p className="text-xs text-stone-500">
+                          {allNearby.length} {tr.shopCatalogLabel}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                      {tr.serviceShoppingSub}
+                    </p>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <a
+                      href="#nearby-shops"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
+                    >
+                      <span>{tr.heroExploreBtn}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={onOpenCategoriesPage}
+                      className="min-h-[38px] rounded-xl border border-stone-200 bg-[#f5f8f6] px-3.5 text-xs font-bold text-stone-800 hover:bg-[#eef6f1]"
+                    >
+                      {tr.navCategories}
+                    </button>
+                    {onOpenOrders && (
+                      <button
+                        type="button"
+                        onClick={onOpenOrders}
+                        className="min-h-[38px] rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-bold text-stone-700 hover:bg-stone-50"
+                      >
+                        {tr.navOrders}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* B. RIDE & TRANSPORT CARD */}
+                <div className="flex flex-col justify-between rounded-3xl border border-[#14532d]/20 bg-gradient-to-br from-[#eef6f1] via-white to-[#f6faf7] p-5 shadow-[0_2px_10px_rgba(20,83,45,0.06)] lg:col-span-7">
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#14532d] text-white">
+                          <Car className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <h3 className="font-display text-base font-bold text-stone-900">
+                            {tr.serviceTransportHeading}
+                          </h3>
+                          <p className="text-xs font-semibold text-[#14532d]">
+                            {tSettings.serviceEnabled
+                              ? `${availableVehicles.length} ${lang === 'bn' ? 'অনলাইন গাড়ি' : 'vehicles online now'}`
+                              : lang === 'bn'
+                                ? 'সাময়িকভাবে বন্ধ'
+                                : 'Currently paused'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {onOpenRides && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenRides(undefined, 'history')}
+                            className="min-h-[34px] rounded-lg border border-stone-200 bg-white px-3 text-xs font-bold text-stone-700 hover:bg-stone-50"
+                          >
+                            {tr.myRidesTab}
+                          </button>
+                        )}
+                        {onOpenDriverPortal && (
+                          <button
+                            type="button"
+                            onClick={onOpenDriverPortal}
+                            className="min-h-[34px] rounded-lg border border-[#14532d]/30 bg-white px-3 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                          >
+                            {tr.navDriver}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                      {tr.serviceTransportSub}
+                    </p>
+                  </div>
+
+                  {tSettings.serviceEnabled && activeCats.length > 0 && (
+                    <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      {activeCats.map((cat) => {
+                        const onlineCount = availableVehicles.filter(
+                          (v) => v.vehicleType === cat.id
+                        ).length;
+                        const catTitle =
+                          lang === 'bn' && cat.labelBn ? cat.labelBn : cat.name;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => onOpenRides?.(cat.id, 'book')}
+                            className="group flex flex-col overflow-hidden rounded-2xl border border-stone-200/90 bg-white text-left transition-all hover:-translate-y-0.5 hover:border-[#14532d]"
+                          >
+                            <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#eef6f1]">
+                              <img
+                                src={cat.imageUrl}
+                                alt={catTitle}
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                              {onlineCount > 0 && (
+                                <span className="absolute right-1.5 top-1.5 rounded-md bg-[#14532d] px-1.5 py-0.5 font-mono-nums text-[9px] font-bold text-white shadow-xs">
+                                  {onlineCount} live
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-1 flex-col justify-between p-2.5">
+                              <div>
+                                <p className="truncate font-display text-xs font-bold text-stone-900">
+                                  {catTitle}
+                                </p>
+                                <p className="mt-0.5 font-mono-nums text-[10px] font-semibold text-[#14532d]">
+                                  ₹{cat.baseFare} + ₹{cat.perKmRate}/km
+                                </p>
+                              </div>
+                              <span className="mt-2 inline-flex items-center gap-1 text-[11px] font-extrabold text-[#14532d]">
+                                <span>{tr.bookRideBtn}</span>
+                                <ArrowRight className="h-3 w-3" />
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          );
+        }
+
         default:
           return null;
       }
@@ -1299,7 +1422,29 @@ export function HomeScreen({
   );
 
   return (
-    <div className="space-y-7 sm:space-y-9">
+    <div className="space-y-5 sm:space-y-7">
+      {/* Compact Top Area Selector Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200/80 bg-white px-3.5 py-2 shadow-2xs">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <AreaSelectorControl
+            lang={lang}
+            districts={districts}
+            areas={areas}
+            selectedLocation={selectedLocation}
+            onSelectLocation={onSelectLocation}
+            externalOpen={areaModalOpen}
+            onExternalOpenChange={setAreaModalOpen}
+            compact
+          />
+          <span className="truncate text-xs text-stone-500">
+            {tr.showingShopsForArea(selectedAreaLabel)}
+          </span>
+        </div>
+        <span className="font-mono-nums text-[11px] font-bold text-[#14532d]">
+          {allNearby.length} {tr.shopCatalogLabel}
+        </span>
+      </div>
+
       {q ? (
         <>
           {renderLocationSearchSection()}

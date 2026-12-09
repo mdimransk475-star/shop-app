@@ -7,6 +7,8 @@ export type Screen =
   | 'checkout'
   | 'shopkeeper'
   | 'orders'
+  | 'rides'
+  | 'driver'
   | 'profile'
   | 'admin';
 
@@ -69,11 +71,44 @@ export interface ProductItem {
   updatedAt?: string;
 }
 
+export interface ServiceDistrict {
+  id: string;
+  name: string;
+  nameBn?: string;
+  state?: string;
+  enabled: boolean;
+  sortOrder: number;
+  updatedAt?: string;
+}
+
+export interface ServiceArea {
+  id: string;
+  districtId: string;
+  districtName: string;
+  name: string;
+  nameBn?: string;
+  pincode?: string;
+  enabled: boolean;
+  sortOrder: number;
+  updatedAt?: string;
+}
+
+export interface UserSelectedLocation {
+  districtId: string;
+  districtName: string;
+  areaId: string;
+  areaName: string;
+}
+
 export interface Shop {
   id: string;
   name: string;
   category: ShopCategory;
   distanceMeters: number;
+  districtId?: string;
+  districtName?: string;
+  areaId?: string;
+  areaName?: string;
   landmark?: string;
   deliveryInfo?: string;
   whatsapp: string;
@@ -145,6 +180,7 @@ export interface AppUserProfile {
   role: UserRole;
   isAdmin?: boolean;
   isBlocked?: boolean;
+  selectedLocation?: UserSelectedLocation;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -160,6 +196,7 @@ export type BuiltinHomepageSectionKey =
   | 'location_search'
   | 'announcements'
   | 'hero_banner'
+  | 'transport_hub'
   | 'promo_banners'
   | 'order_mode'
   | 'categories'
@@ -182,6 +219,8 @@ export type HomepageCtaTarget =
   | 'orders'
   | 'shopkeeper'
   | 'offers'
+  | 'rides'
+  | 'driver'
   | 'custom_shop';
 
 export interface HomepageCustomBlockItem {
@@ -293,6 +332,7 @@ export interface HomepageFeatureFlags {
   showAnnouncements: boolean;
   showHeroBanner: boolean;
   showHeroShopkeeperCta: boolean;
+  showTransportHub?: boolean;
   showPromoBanners: boolean;
   showOrderModeSelector: boolean;
   showCategoryStrip: boolean;
@@ -326,4 +366,126 @@ export interface HomepageConfig {
   updatedByUid?: string;
   updatedByEmail?: string;
 }
+
+// ===== RIDE & TRANSPORT BOOKING SYSTEM (Strictly Separate from Shopping) =====
+
+export type RideBookingStatus =
+  | 'requested'
+  | 'accepted'
+  | 'arriving'
+  | 'started'
+  | 'completed'
+  | 'cancelled';
+
+export type DriverApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export type CancelCutoffStage = 'requested' | 'accepted' | 'arriving';
+
+export interface LatLngPoint {
+  lat: number;
+  lng: number;
+}
+
+export interface VehicleCategory {
+  id: string;
+  name: string;
+  labelBn?: string;
+  description?: string;
+  descriptionBn?: string;
+  imageUrl: string;
+  imageStoragePath?: string;
+  baseFare: number;
+  perKmRate: number;
+  minimumFare: number;
+  maxPassengers: number;
+  sortOrder: number;
+  enabled: boolean;
+  updatedAt?: string;
+}
+
+export interface TransportSettings {
+  id: 'global';
+  serviceEnabled: boolean;
+  allowCustomerCancelBeforeStatus: CancelCutoffStage;
+  cancellationNote: string;
+  cancellationNoteBn?: string;
+  updatedByUid?: string;
+  updatedAt?: string;
+}
+
+export interface DriverProfile {
+  uid: string;
+  fullName: string;
+  phone: string;
+  email: string;
+  profilePhotoUrl?: string;
+  profilePhotoStoragePath?: string;
+  licenceNumber: string;
+  licencePhotoUrl?: string;
+  licencePhotoStoragePath?: string;
+  vehicleType: string;
+  approvalStatus: DriverApprovalStatus;
+  rejectionReason?: string;
+  isOnline: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DriverVehicle {
+  id: string;
+  driverUid: string;
+  driverDisplayName: string;
+  driverPhotoUrl?: string;
+  vehicleType: string;
+  modelName: string;
+  regNumber: string;
+  seats: number;
+  photoUrl?: string;
+  photoStoragePath?: string;
+  isAvailable: boolean;
+  approvalStatus: DriverApprovalStatus;
+  rejectionReason?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RideBooking {
+  bookingId: string;
+  customerUid: string;
+  customerName: string;
+  customerPhone: string;
+  vehicleType: string;
+  vehicleTypeName: string;
+  requestedVehicleId?: string;
+  pickupLocationName: string;
+  pickupAddress: string;
+  pickupLat: number;
+  pickupLng: number;
+  destinationLocationName: string;
+  destinationAddress: string;
+  destinationLat: number;
+  destinationLng: number;
+  distanceKm: number;
+  durationMinutes: number;
+  estimatedFare: number;
+  fareSummary: string;
+  passengers: number;
+  scheduleMode: 'now' | 'later';
+  scheduledFor?: string;
+  notes?: string;
+  status: RideBookingStatus;
+  driverUid?: string;
+  driverName?: string;
+  driverPhone?: string;
+  vehicleId?: string;
+  vehicleModel?: string;
+  vehicleRegNumber?: string;
+  vehiclePhotoUrl?: string;
+  cancelledBy?: 'customer' | 'driver' | 'admin' | '';
+  cancellationReason?: string;
+  statusUpdatedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 

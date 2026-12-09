@@ -103,6 +103,15 @@ export const DEFAULT_HOMEPAGE_SECTIONS: HomepageSectionConfig[] = [
     order: 10,
     maxItems: 4,
   },
+  {
+    id: 'sec-transport-hub',
+    type: 'builtin',
+    builtinKey: 'transport_hub',
+    label: 'A. Shopping & B. Ride & Transport Hub',
+    enabled: true,
+    visible: true,
+    order: 4,
+  },
 ];
 
 export function createDefaultPopularCategories(): HomepageCategorySetting[] {
@@ -144,6 +153,7 @@ export function createDefaultHomepageConfig(
       showAnnouncements: true,
       showHeroBanner: true,
       showHeroShopkeeperCta: true,
+      showTransportHub: true,
       showPromoBanners: true,
       showOrderModeSelector: true,
       showCategoryStrip: true,

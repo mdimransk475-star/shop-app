@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SELECTED_LOCATION,
   DEFAULT_SHOPS,
   EMAILJS_CONFIG,
   MAX_PRODUCT_IMAGES,
@@ -15,6 +16,7 @@ import {
   ProductImage,
   ProductItem,
   Shop,
+  UserSelectedLocation,
 } from '../types/parchi';
 
 declare global {
@@ -100,6 +102,57 @@ export function saveUnlockedShops(ids: string[]): void {
   } catch {
     // ignore sessionStorage error
   }
+}
+
+export function loadSelectedLocation(): UserSelectedLocation {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.SELECTED_LOCATION);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UserSelectedLocation>;
+      if (
+        parsed &&
+        typeof parsed.districtId === 'string' &&
+        parsed.districtId.trim() &&
+        typeof parsed.districtName === 'string' &&
+        parsed.districtName.trim() &&
+        typeof parsed.areaId === 'string' &&
+        parsed.areaId.trim() &&
+        typeof parsed.areaName === 'string' &&
+        parsed.areaName.trim()
+      ) {
+        return {
+          districtId: parsed.districtId.trim(),
+          districtName: parsed.districtName.trim(),
+          areaId: parsed.areaId.trim(),
+          areaName: parsed.areaName.trim(),
+        };
+      }
+    }
+  } catch {
+    // ignore localStorage error
+  }
+  return DEFAULT_SELECTED_LOCATION;
+}
+
+export function saveSelectedLocation(loc: UserSelectedLocation): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.SELECTED_LOCATION, JSON.stringify(loc));
+  } catch {
+    // ignore localStorage error
+  }
+}
+
+export function doesShopMatchLocation(
+  shop: Shop,
+  loc: UserSelectedLocation | null | undefined
+): boolean {
+  if (!loc || !loc.districtId) return false;
+  if (!shop.districtId || !shop.areaId) return false;
+  if (shop.districtId !== loc.districtId) return false;
+  if (loc.areaId && loc.areaId !== 'all' && shop.areaId !== loc.areaId) {
+    return false;
+  }
+  return true;
 }
 
 export function normalizeIndianWhatsApp(raw: string): string {

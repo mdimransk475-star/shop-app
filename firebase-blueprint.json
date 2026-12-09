@@ -27,6 +27,26 @@
           "type": "integer",
           "description": "Distance from village center in meters."
         },
+        "districtId": {
+          "type": "string",
+          "description": "Slug ID of the authorized district where the shop is registered.",
+          "maxLength": 128
+        },
+        "districtName": {
+          "type": "string",
+          "description": "Display name of the shop's district.",
+          "maxLength": 80
+        },
+        "areaId": {
+          "type": "string",
+          "description": "Slug ID of the authorized village/town/local area inside the district.",
+          "maxLength": 128
+        },
+        "areaName": {
+          "type": "string",
+          "description": "Display name of the shop's village/town/local area.",
+          "maxLength": 80
+        },
         "landmark": {
           "type": "string",
           "description": "Optional village landmark.",
@@ -431,6 +451,10 @@
           "type": "boolean",
           "description": "Admin-managed suspension status."
         },
+        "selectedLocation": {
+          "type": "object",
+          "description": "Saved customer/shopkeeper district & village selection."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -443,6 +467,38 @@
         }
       },
       "required": ["uid", "email", "displayName", "role", "isBlocked", "createdAt", "updatedAt"]
+    },
+    "District": {
+      "title": "District",
+      "description": "Admin-managed district enabled for Village Parchi service.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameBn": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "nameBn", "state", "enabled", "sortOrder", "updatedAt"]
+    },
+    "ServiceArea": {
+      "title": "ServiceArea",
+      "description": "Admin-managed village, town, or local area within a district.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "districtId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "districtName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameBn": { "type": "string", "maxLength": 80 },
+        "pincode": { "type": "string", "maxLength": 10 },
+        "enabled": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "districtId", "districtName", "name", "nameBn", "pincode", "enabled", "sortOrder", "updatedAt"]
     },
     "ProductCategory": {
       "title": "ProductCategory",
@@ -620,6 +676,141 @@
         "updatedByEmail",
         "updatedAt"
       ]
+    },
+    "TransportSettings": {
+      "title": "TransportSettings",
+      "description": "Admin-managed global settings for the Ride & Transport booking module.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["global"] },
+        "serviceEnabled": { "type": "boolean" },
+        "allowCustomerCancelBeforeStatus": { "type": "string", "enum": ["requested", "accepted", "arriving"] },
+        "cancellationNote": { "type": "string", "maxLength": 500 },
+        "cancellationNoteBn": { "type": "string", "maxLength": 500 },
+        "updatedByUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "serviceEnabled", "allowCustomerCancelBeforeStatus", "cancellationNote", "cancellationNoteBn", "updatedByUid", "updatedAt"]
+    },
+    "VehicleCategory": {
+      "title": "VehicleCategory",
+      "description": "Admin-configured vehicle booking category and fare rates (Toto, Auto, Maruti/Car, Passenger Van, etc.).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "labelBn": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "descriptionBn": { "type": "string", "maxLength": 300 },
+        "imageUrl": { "type": "string", "maxLength": 200000 },
+        "imageStoragePath": { "type": "string", "maxLength": 300 },
+        "baseFare": { "type": "number" },
+        "perKmRate": { "type": "number" },
+        "minimumFare": { "type": "number" },
+        "maxPassengers": { "type": "integer" },
+        "sortOrder": { "type": "integer" },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "labelBn", "description", "descriptionBn", "imageUrl", "imageStoragePath", "baseFare", "perKmRate", "minimumFare", "maxPassengers", "sortOrder", "enabled", "updatedAt"]
+    },
+    "DriverProfile": {
+      "title": "DriverProfile",
+      "description": "Verified driver profile and licence verification details isolated to the driver and admins.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "pattern": "^\\d{10}$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "profilePhotoUrl": { "type": "string", "maxLength": 200000 },
+        "profilePhotoStoragePath": { "type": "string", "maxLength": 300 },
+        "licenceNumber": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "licencePhotoUrl": { "type": "string", "maxLength": 200000 },
+        "licencePhotoStoragePath": { "type": "string", "maxLength": 300 },
+        "vehicleType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "isOnline": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "phone", "email", "profilePhotoUrl", "profilePhotoStoragePath", "licenceNumber", "licencePhotoUrl", "licencePhotoStoragePath", "vehicleType", "approvalStatus", "rejectionReason", "isOnline", "createdAt", "updatedAt"]
+    },
+    "DriverVehicle": {
+      "title": "DriverVehicle",
+      "description": "Publicly browsable vehicle record registered by a driver without exposing driver licence PII.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "driverPhotoUrl": { "type": "string", "maxLength": 200000 },
+        "vehicleType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "modelName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "regNumber": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "seats": { "type": "integer" },
+        "photoUrl": { "type": "string", "maxLength": 200000 },
+        "photoStoragePath": { "type": "string", "maxLength": 300 },
+        "isAvailable": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "driverUid", "driverDisplayName", "driverPhotoUrl", "vehicleType", "modelName", "regNumber", "seats", "photoUrl", "photoStoragePath", "isAvailable", "approvalStatus", "createdAt", "updatedAt"]
+    },
+    "RideBooking": {
+      "title": "RideBooking",
+      "description": "Customer ride booking and live tracking state strictly separate from shopping orders.",
+      "type": "object",
+      "properties": {
+        "bookingId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "pattern": "^\\d{10}$" },
+        "vehicleType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "vehicleTypeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "requestedVehicleId": { "type": "string", "maxLength": 128 },
+        "pickupLocationName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "pickupAddress": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "pickupLat": { "type": "number" },
+        "pickupLng": { "type": "number" },
+        "destinationLocationName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "destinationAddress": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "destinationLat": { "type": "number" },
+        "destinationLng": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "durationMinutes": { "type": "integer" },
+        "estimatedFare": { "type": "number" },
+        "fareSummary": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "passengers": { "type": "integer" },
+        "scheduleMode": { "type": "string", "enum": ["now", "later"] },
+        "scheduledFor": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["requested", "accepted", "arriving", "started", "completed", "cancelled"] },
+        "driverUid": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 120 },
+        "driverPhone": { "type": "string", "maxLength": 20 },
+        "vehicleId": { "type": "string", "maxLength": 128 },
+        "vehicleModel": { "type": "string", "maxLength": 100 },
+        "vehicleRegNumber": { "type": "string", "maxLength": 32 },
+        "vehiclePhotoUrl": { "type": "string", "maxLength": 200000 },
+        "cancelledBy": { "type": "string", "enum": ["", "customer", "driver", "admin"] },
+        "cancellationReason": { "type": "string", "maxLength": 300 },
+        "statusUpdatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "bookingId", "customerUid", "customerName", "customerPhone", "vehicleType", "vehicleTypeName",
+        "requestedVehicleId", "pickupLocationName", "pickupAddress", "pickupLat", "pickupLng",
+        "destinationLocationName", "destinationAddress", "destinationLat", "destinationLng",
+        "distanceKm", "durationMinutes", "estimatedFare", "fareSummary", "passengers",
+        "scheduleMode", "scheduledFor", "notes", "status", "driverUid", "driverName",
+        "driverPhone", "vehicleId", "vehicleModel", "vehicleRegNumber", "vehiclePhotoUrl",
+        "cancelledBy", "cancellationReason", "statusUpdatedAt", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -647,6 +838,14 @@
       "schema": { "$ref": "#/entities/ProductCategory" },
       "description": "Marketplace categories readable publicly and writable only by admins."
     },
+    "/districts/{districtId}": {
+      "schema": { "$ref": "#/entities/District" },
+      "description": "Authorized districts readable publicly and managed by admins."
+    },
+    "/areas/{areaId}": {
+      "schema": { "$ref": "#/entities/ServiceArea" },
+      "description": "Authorized villages, towns, and local areas inside districts readable publicly and managed by admins."
+    },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Trusted admin allowlist documents."
@@ -654,6 +853,26 @@
     "/site_config/{configId}": {
       "schema": { "$ref": "#/entities/HomepageConfig" },
       "description": "Primary Super Admin controlled homepage draft and published configuration."
+    },
+    "/transport_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/TransportSettings" },
+      "description": "Admin-managed global Ride & Transport settings."
+    },
+    "/vehicle_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/VehicleCategory" },
+      "description": "Vehicle categories and fare pricing readable publicly and writable by admins."
+    },
+    "/drivers/{driverUid}": {
+      "schema": { "$ref": "#/entities/DriverProfile" },
+      "description": "Private driver verification profile and licence documents readable only by the driver or admin."
+    },
+    "/vehicles/{vehicleId}": {
+      "schema": { "$ref": "#/entities/DriverVehicle" },
+      "description": "Publicly browsable approved vehicles registered by drivers."
+    },
+    "/ride_bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/RideBooking" },
+      "description": "Customer ride bookings and live status tracking isolated to customer, approved/assigned driver, and admin."
     }
   }
 }

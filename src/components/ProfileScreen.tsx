@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   ArrowRight,
+  Car,
   Check,
   ClipboardList,
   LogOut,
@@ -13,22 +14,36 @@ import {
 } from 'lucide-react';
 import { STORAGE_KEYS } from '../config/appConfig';
 import { getTranslator } from '../i18n/translations';
-import { Language, OrderMode, RadiusMetersOption } from '../types/parchi';
+import {
+  Language,
+  OrderMode,
+  RadiusMetersOption,
+  ServiceArea,
+  ServiceDistrict,
+  UserSelectedLocation,
+} from '../types/parchi';
+import { AreaSelectorControl } from './AreaSelectorControl';
 
 interface ProfileScreenProps {
   lang: Language;
   currentUser: User | null;
   isAdmin: boolean;
   villageLocation: string;
+  districts: ServiceDistrict[];
+  areas: ServiceArea[];
+  selectedLocation: UserSelectedLocation;
   radiusMeters: RadiusMetersOption;
   orderMode: OrderMode;
   onChangeLanguage: (next: Language) => void;
   onChangeVillageLocation: (next: string) => void;
+  onSelectLocation: (next: UserSelectedLocation) => void;
   onChangeRadiusMeters: (next: RadiusMetersOption) => void;
   onChangeOrderMode: (mode: OrderMode) => void;
   onSignInGoogle: () => Promise<void>;
   onSignOutGoogle: () => Promise<void>;
   onOpenOrders: () => void;
+  onOpenRides: (subTab?: 'book' | 'history') => void;
+  onOpenDriverPortal: () => void;
   onOpenShopkeeper: () => void;
   onOpenAdmin: () => void;
 }
@@ -38,15 +53,21 @@ export function ProfileScreen({
   currentUser,
   isAdmin,
   villageLocation,
+  districts,
+  areas,
+  selectedLocation,
   radiusMeters,
   orderMode,
   onChangeLanguage,
   onChangeVillageLocation,
+  onSelectLocation,
   onChangeRadiusMeters,
   onChangeOrderMode,
   onSignInGoogle,
   onSignOutGoogle,
   onOpenOrders,
+  onOpenRides,
+  onOpenDriverPortal,
   onOpenShopkeeper,
   onOpenAdmin,
 }: ProfileScreenProps) {
@@ -139,11 +160,21 @@ export function ProfileScreen({
       <div className="grid grid-cols-1 gap-5 md:grid-cols-12">
         {/* 2. Saved Village Delivery Details */}
         <section className="rounded-3xl border border-stone-200/90 bg-white p-5 shadow-2xs md:col-span-7">
-          <div className="flex items-center gap-2">
-            <MapPin className="h-4 w-4 text-[#14532d]" />
-            <h3 className="font-display text-base font-bold text-stone-900">
-              {tr.savedAddressTitle}
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <MapPin className="h-4 w-4 text-[#14532d]" />
+              <h3 className="font-display text-base font-bold text-stone-900">
+                {tr.savedAddressTitle}
+              </h3>
+            </div>
+            <AreaSelectorControl
+              lang={lang}
+              districts={districts}
+              areas={areas}
+              selectedLocation={selectedLocation}
+              onSelectLocation={onSelectLocation}
+              compact
+            />
           </div>
 
           <div className="mt-4 space-y-3">
@@ -365,6 +396,48 @@ export function ProfileScreen({
                 </p>
                 <p className="line-clamp-1 text-xs text-stone-500">
                   {tr.shopkeeperPortalDesc}
+                </p>
+              </div>
+            </div>
+            <ArrowRight className="h-4 w-4 shrink-0 text-[#14532d]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenRides('book')}
+            className="flex items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-left shadow-2xs transition-all hover:border-[#14532d]/45"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
+                <Car className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-stone-900">
+                  {tr.ridesTitle}
+                </p>
+                <p className="line-clamp-1 text-xs text-stone-500">
+                  {tr.ridesSub}
+                </p>
+              </div>
+            </div>
+            <ArrowRight className="h-4 w-4 shrink-0 text-[#14532d]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenDriverPortal}
+            className="flex items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-left shadow-2xs transition-all hover:border-[#14532d]/45"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-stone-900">
+                  {tr.driverPortalTitle}
+                </p>
+                <p className="line-clamp-1 text-xs text-stone-500">
+                  {tr.driverPortalSub}
                 </p>
               </div>
             </div>

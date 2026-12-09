@@ -19,6 +19,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  DEFAULT_AREAS,
+  DEFAULT_DISTRICTS,
+} from '../config/appConfig';
+import {
   APP_ADMIN_EMAIL,
   auth,
   db,
@@ -32,10 +36,13 @@ import {
   OrderRecord,
   OrderStatus,
   ProductItem,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
   ShopApprovalStatus,
   ShopCategory,
   UserRole,
+  UserSelectedLocation,
 } from '../types/parchi';
 import { getProductImages, syncProductImageFields } from '../utils/helpers';
 import { normalizeHomepageConfig } from '../utils/homepageConfig';
@@ -167,6 +174,8 @@ function mapDocToOrder(docId: string, data: Record<string, unknown>): OrderRecor
 }
 
 function buildShopPayload(shop: Shop, ownerUid: string, itemCount: number) {
+  const districtId = sanitizeId(shop.districtId || '', '');
+  const areaId = sanitizeId(shop.areaId || '', '');
   return {
     id: sanitizeId(shop.id, 'shop'),
     name: String(shop.name || '').trim().slice(0, 120) || 'Village Shop',
@@ -175,6 +184,14 @@ function buildShopPayload(shop: Shop, ownerUid: string, itemCount: number) {
       1,
       Math.min(5000, Math.round(Number(shop.distanceMeters) || 300))
     ),
+    ...(districtId ? { districtId } : {}),
+    ...(shop.districtName
+      ? { districtName: String(shop.districtName).trim().slice(0, 80) }
+      : {}),
+    ...(areaId ? { areaId } : {}),
+    ...(shop.areaName
+      ? { areaName: String(shop.areaName).trim().slice(0, 80) }
+      : {}),
     landmark: String(shop.landmark || '').trim().slice(0, 160),
     deliveryInfo: String(shop.deliveryInfo || '').trim().slice(0, 120),
     whatsapp: String(shop.whatsapp || '').replace(/\D/g, '').slice(0, 12),
@@ -226,6 +243,34 @@ function buildProductPayload(
   };
 }
 
+function mapDocToShop(docId: string, data: Record<string, unknown>): Shop {
+  return {
+    id: String(data.id || docId),
+    name: String(data.name || ''),
+    category: normalizeCategory(data.category),
+    distanceMeters: Number(data.distanceMeters || 300),
+    districtId: data.districtId ? String(data.districtId) : '',
+    districtName: data.districtName ? String(data.districtName) : '',
+    areaId: data.areaId ? String(data.areaId) : '',
+    areaName: data.areaName ? String(data.areaName) : '',
+    landmark: String(data.landmark || ''),
+    deliveryInfo: String(data.deliveryInfo || ''),
+    whatsapp: String(data.whatsapp || ''),
+    email: String(data.email || ''),
+    ownerUid: String(data.ownerUid || ''),
+    itemCount: Number(data.itemCount || 0),
+    isOpen: data.isOpen !== false,
+    isFeatured: Boolean(data.isFeatured),
+    approvalStatus: normalizeApprovalStatus(data.approvalStatus),
+    description: String(data.description || ''),
+    bannerUrl: String(data.photoUrl || data.bannerUrl || ''),
+    photoUrl: String(data.photoUrl || data.bannerUrl || ''),
+    photoStoragePath: String(data.photoStoragePath || ''),
+    source: 'firestore' as const,
+    items: [],
+  };
+}
+
 export function subscribeShops(
   onData: (shops: Shop[]) => void,
   onError?: (err: Error) => void
@@ -237,29 +282,50 @@ export function subscribeShops(
     q,
     (snapshot) => {
       const next: Shop[] = snapshot.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            id: String(data.id || d.id),
-            name: String(data.name || ''),
-            category: normalizeCategory(data.category),
-            distanceMeters: Number(data.distanceMeters || 300),
-            landmark: String(data.landmark || ''),
-            deliveryInfo: String(data.deliveryInfo || ''),
-            whatsapp: String(data.whatsapp || ''),
-            email: String(data.email || ''),
-            ownerUid: String(data.ownerUid || ''),
-            itemCount: Number(data.itemCount || 0),
-            isOpen: data.isOpen !== false,
-            isFeatured: Boolean(data.isFeatured),
-            approvalStatus: normalizeApprovalStatus(data.approvalStatus),
-            description: String(data.description || ''),
-            bannerUrl: String(data.photoUrl || data.bannerUrl || ''),
-            photoUrl: String(data.photoUrl || data.bannerUrl || ''),
-            photoStoragePath: String(data.photoStoragePath || ''),
-            source: 'firestore' as const,
-            items: [],
-          };
+        .map((d) => mapDocToShop(d.id, d.data()))
+        .sort((a, b) => a.distanceMeters - b.distanceMeters);
+      onData(next);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribeShopsByLocation(
+  districtId: string,
+  areaId: string,
+  onData: (shops: Shop[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const cleanDistrictId = sanitizeId(districtId, '');
+  if (!cleanDistrictId) {
+    onData([]);
+    return () => {};
+  }
+
+  const path = `shops(district=${cleanDistrictId})`;
+  const q = query(
+    collection(db, 'shops'),
+    where('districtId', '==', cleanDistrictId),
+    limit(100)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const next: Shop[] = snapshot.docs
+        .map((d) => mapDocToShop(d.id, d.data()))
+        .filter((s) => {
+          if (s.districtId !== cleanDistrictId || !s.areaId) return false;
+          if (areaId && areaId !== 'all' && s.areaId !== areaId) return false;
+          return true;
         })
         .sort((a, b) => a.distanceMeters - b.distanceMeters);
       onData(next);
@@ -490,6 +556,8 @@ export async function updateShopDetailsInFirestore(
   try {
     const batch = writeBatch(db);
     const shopRef = doc(db, 'shops', shop.id);
+    const cleanDistrictId = sanitizeId(shop.districtId || '', '');
+    const cleanAreaId = sanitizeId(shop.areaId || '', '');
     batch.update(shopRef, {
       name: String(shop.name || '').trim().slice(0, 120),
       category: normalizeCategory(shop.category),
@@ -497,6 +565,14 @@ export async function updateShopDetailsInFirestore(
         1,
         Math.min(5000, Math.round(Number(shop.distanceMeters) || 300))
       ),
+      ...(cleanDistrictId && shop.districtName && cleanAreaId && shop.areaName
+        ? {
+            districtId: cleanDistrictId,
+            districtName: String(shop.districtName).trim().slice(0, 80),
+            areaId: cleanAreaId,
+            areaName: String(shop.areaName).trim().slice(0, 80),
+          }
+        : {}),
       landmark: String(shop.landmark || '').trim().slice(0, 160),
       deliveryInfo: String(shop.deliveryInfo || '').trim().slice(0, 120),
       whatsapp: String(shop.whatsapp || '').replace(/\D/g, '').slice(0, 12),
@@ -539,6 +615,10 @@ export async function updateShopByAdminInFirestore(
     isFeatured?: boolean;
     isOpen?: boolean;
     category?: ShopCategory;
+    districtId?: string;
+    districtName?: string;
+    areaId?: string;
+    areaName?: string;
   }
 ): Promise<void> {
   const path = `shops/${shopId}`;
@@ -921,6 +1001,260 @@ export async function deleteCategoryInFirestore(catId: string): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+}
+
+// ===== MULTI-DISTRICT & SERVICE AREA SUBSCRIPTIONS & ADMIN CRUD =====
+
+export function subscribeDistricts(
+  onData: (districts: ServiceDistrict[], fromServerEmpty: boolean) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'districts';
+  const q = query(collection(db, path), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ServiceDistrict[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            name: String(data.name || ''),
+            nameBn: String(data.nameBn || ''),
+            state: String(data.state || 'West Bengal'),
+            enabled: data.enabled !== false,
+            sortOrder: Number(data.sortOrder || 0),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+      onData(list, snapshot.empty && !snapshot.metadata.fromCache);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribeAreas(
+  onData: (areas: ServiceArea[], fromServerEmpty: boolean) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'areas';
+  const q = query(collection(db, path), limit(300));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ServiceArea[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            districtId: String(data.districtId || ''),
+            districtName: String(data.districtName || ''),
+            name: String(data.name || ''),
+            nameBn: String(data.nameBn || ''),
+            pincode: String(data.pincode || ''),
+            enabled: data.enabled !== false,
+            sortOrder: Number(data.sortOrder || 0),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+      onData(list, snapshot.empty && !snapshot.metadata.fromCache);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function saveDistrictInFirestore(
+  district: ServiceDistrict
+): Promise<string> {
+  const id = sanitizeId(
+    district.id || district.name.toLowerCase(),
+    `dist-${Date.now()}`
+  );
+  const path = `districts/${id}`;
+  try {
+    await setDoc(doc(db, 'districts', id), {
+      id,
+      name: String(district.name || '').trim().slice(0, 80),
+      nameBn: String(district.nameBn || '').trim().slice(0, 80),
+      state: String(district.state || 'West Bengal').trim().slice(0, 80),
+      enabled: district.enabled !== false,
+      sortOrder: Math.max(0, Math.min(1000, Math.round(district.sortOrder || 0))),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteDistrictInFirestore(
+  districtId: string
+): Promise<void> {
+  const path = `districts/${districtId}`;
+  try {
+    const areaSnap = await getDocs(
+      query(
+        collection(db, 'areas'),
+        where('districtId', '==', districtId),
+        limit(300)
+      )
+    );
+    const batch = writeBatch(db);
+    areaSnap.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(doc(db, 'districts', districtId));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveServiceAreaInFirestore(
+  area: ServiceArea
+): Promise<string> {
+  const id = sanitizeId(
+    area.id || `${area.districtId}-${area.name.toLowerCase()}`,
+    `area-${Date.now()}`
+  );
+  const path = `areas/${id}`;
+  try {
+    await setDoc(doc(db, 'areas', id), {
+      id,
+      districtId: sanitizeId(area.districtId, ''),
+      districtName: String(area.districtName || '').trim().slice(0, 80),
+      name: String(area.name || '').trim().slice(0, 80),
+      nameBn: String(area.nameBn || '').trim().slice(0, 80),
+      pincode: String(area.pincode || '').trim().slice(0, 10),
+      enabled: area.enabled !== false,
+      sortOrder: Math.max(0, Math.min(1000, Math.round(area.sortOrder || 0))),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteServiceAreaInFirestore(areaId: string): Promise<void> {
+  const path = `areas/${areaId}`;
+  try {
+    await deleteDoc(doc(db, 'areas', areaId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function seedDefaultLocationsInFirestore(): Promise<void> {
+  const path = 'districts(seed)';
+  try {
+    const distBatch = writeBatch(db);
+    for (const dist of DEFAULT_DISTRICTS) {
+      distBatch.set(doc(db, 'districts', dist.id), {
+        id: dist.id,
+        name: dist.name,
+        nameBn: dist.nameBn || '',
+        state: dist.state || 'West Bengal',
+        enabled: dist.enabled,
+        sortOrder: dist.sortOrder,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await distBatch.commit();
+
+    const areaBatch = writeBatch(db);
+    for (const area of DEFAULT_AREAS) {
+      areaBatch.set(doc(db, 'areas', area.id), {
+        id: area.id,
+        districtId: area.districtId,
+        districtName: area.districtName,
+        name: area.name,
+        nameBn: area.nameBn || '',
+        pincode: area.pincode || '',
+        enabled: area.enabled,
+        sortOrder: area.sortOrder,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await areaBatch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveUserSelectedLocationInFirestore(
+  uid: string,
+  loc: UserSelectedLocation
+): Promise<void> {
+  if (!uid) return;
+  try {
+    const userRef = doc(db, 'users', uid);
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) return;
+    await updateDoc(userRef, {
+      selectedLocation: {
+        districtId: sanitizeId(loc.districtId, 'murshidabad'),
+        districtName: String(loc.districtName || '').trim().slice(0, 80),
+        areaId: sanitizeId(loc.areaId, 'all'),
+        areaName: String(loc.areaName || 'All areas').trim().slice(0, 80),
+      },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Could not sync user selectedLocation:', err);
+  }
+}
+
+export async function getUserSelectedLocationFromFirestore(
+  uid: string
+): Promise<UserSelectedLocation | null> {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    const raw = snap.data()?.selectedLocation as
+      | Partial<UserSelectedLocation>
+      | undefined;
+    if (
+      raw &&
+      typeof raw.districtId === 'string' &&
+      raw.districtId &&
+      typeof raw.districtName === 'string' &&
+      raw.districtName &&
+      typeof raw.areaId === 'string' &&
+      raw.areaId &&
+      typeof raw.areaName === 'string' &&
+      raw.areaName
+    ) {
+      return {
+        districtId: raw.districtId,
+        districtName: raw.districtName,
+        areaId: raw.areaId,
+        areaName: raw.areaName,
+      };
+    }
+  } catch {
+    // non-fatal
+  }
+  return null;
 }
 
 function sanitizeHomepagePayload(

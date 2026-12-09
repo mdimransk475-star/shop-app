@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  ArrowRight,
   CheckCircle2,
+  Clock,
   Plus,
   ShieldCheck,
   Star,
@@ -33,18 +35,30 @@ import {
   updateUserByAdminInFirestore,
 } from '../services/firestoreService';
 import {
+  subscribeAllDriversForAdmin,
+  subscribeAllVehiclesForAdmin,
+} from '../services/transportService';
+import {
   AppUserProfile,
+  DriverProfile,
+  DriverVehicle,
   HomepageConfig,
   Language,
   MarketplaceCategory,
   OrderRecord,
   OrderStatus,
   ProductItem,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
+  TransportSettings,
   UserRole,
+  VehicleCategory,
 } from '../types/parchi';
 import { formatOrderDate } from '../utils/helpers';
+import { AdminLocationManager } from './AdminLocationManager';
 import { HomepageManagerPanel } from './HomepageManagerPanel';
+import { AdminTransportPanel } from './transport/AdminTransportPanel';
 
 interface AdminDashboardScreenProps {
   lang: Language;
@@ -52,7 +66,12 @@ interface AdminDashboardScreenProps {
   shops: Shop[];
   marketplaceProducts: ProductItem[];
   categories: MarketplaceCategory[];
+  districts: ServiceDistrict[];
+  areas: ServiceArea[];
+  hasRemoteLocations: boolean;
   publishedHomepageConfig: HomepageConfig;
+  transportSettings: TransportSettings;
+  vehicleCategories: VehicleCategory[];
   onOpenHomepagePreview: (draft: HomepageConfig) => void;
   onRequestConfirm: (opts: {
     message: string;
@@ -61,7 +80,14 @@ interface AdminDashboardScreenProps {
   }) => void;
 }
 
-type AdminTab = 'shops' | 'products' | 'orders' | 'users' | 'homepage';
+type AdminTab =
+  | 'shops'
+  | 'products'
+  | 'orders'
+  | 'locations'
+  | 'transport'
+  | 'users'
+  | 'homepage';
 
 export function AdminDashboardScreen({
   lang,
@@ -69,7 +95,12 @@ export function AdminDashboardScreen({
   shops,
   marketplaceProducts,
   categories,
+  districts,
+  areas,
+  hasRemoteLocations,
   publishedHomepageConfig,
+  transportSettings,
+  vehicleCategories,
   onOpenHomepagePreview,
   onRequestConfirm,
 }: AdminDashboardScreenProps) {
@@ -78,6 +109,8 @@ export function AdminDashboardScreen({
   const [tab, setTab] = useState<AdminTab>('shops');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [users, setUsers] = useState<AppUserProfile[]>([]);
+  const [drivers, setDrivers] = useState<DriverProfile[]>([]);
+  const [vehicles, setVehicles] = useState<DriverVehicle[]>([]);
   const [catName, setCatName] = useState('');
   const [catNameBn, setCatNameBn] = useState('');
   const [banner, setBanner] = useState<{
@@ -102,11 +135,37 @@ export function AdminDashboardScreen({
           message: formatFirebaseErrorMessage(err, lang, 'read'),
         })
     );
+    const unsubDrivers = subscribeAllDriversForAdmin(
+      (list) => setDrivers(list),
+      (err) =>
+        setBanner({
+          type: 'error',
+          message: formatFirebaseErrorMessage(err, lang, 'read'),
+        })
+    );
+    const unsubVehicles = subscribeAllVehiclesForAdmin(
+      (list) => setVehicles(list),
+      (err) =>
+        setBanner({
+          type: 'error',
+          message: formatFirebaseErrorMessage(err, lang, 'read'),
+        })
+    );
     return () => {
       unsubOrders();
       unsubUsers();
+      unsubDrivers();
+      unsubVehicles();
     };
   }, [lang]);
+
+  const pendingDriversCount = drivers.filter(
+    (d) => d.approvalStatus === 'pending'
+  ).length;
+  const pendingVehiclesCount = vehicles.filter(
+    (v) => v.approvalStatus === 'pending'
+  ).length;
+  const totalPendingTransport = pendingDriversCount + pendingVehiclesCount;
 
   async function handleShopModeration(
     shop: Shop,
@@ -253,13 +312,57 @@ export function AdminDashboardScreen({
         </div>
       </section>
 
+      {/* Urgent Pending Driver / Vehicle Review Notification Banner */}
+      {totalPendingTransport > 0 && tab !== 'transport' && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-2xs sm:flex-row sm:items-center">
+          <div className="flex items-start gap-2.5">
+            <Clock className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+            <div>
+              <p className="text-xs font-extrabold uppercase tracking-wide text-amber-900">
+                {lang === 'bn'
+                  ? `অপেক্ষমান ড্রাইভার ও গাড়ি অনুমোদন: ${pendingDriversCount} জন ড্রাইভার, ${pendingVehiclesCount}টি গাড়ি`
+                  : `Pending Transport Reviews: ${pendingDriversCount} Driver${
+                      pendingDriversCount === 1 ? '' : 's'
+                    }, ${pendingVehiclesCount} Vehicle${
+                      pendingVehiclesCount === 1 ? '' : 's'
+                    }`}
+              </p>
+              <p className="mt-0.5 text-xs text-amber-800">
+                {lang === 'bn'
+                  ? 'অনুমোদন বা বাতিল করতে নিচের বাটনে ক্লিক করে Transport বিভাগে যান।'
+                  : 'Open Transport Management to inspect licence documents and approve or reject applications.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTab('transport')}
+            className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-700 px-4 text-xs font-bold text-white transition-colors hover:bg-amber-800"
+          >
+            <span>
+              {lang === 'bn'
+                ? 'ড্রাইভার ও গাড়ি যাচাই করুন'
+                : 'Review Pending Drivers & Vehicles'}
+            </span>
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        </section>
+      )}
+
       {/* Admin Tabs */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
         {(
           [
             ['shops', tr.adminTabShops],
+            ['locations', tr.adminTabLocations],
             ['products', tr.adminTabProducts],
             ['orders', tr.adminTabOrders],
+            [
+              'transport',
+              totalPendingTransport > 0
+                ? `${tr.adminTabTransport} (${totalPendingTransport} Pending)`
+                : tr.adminTabTransport,
+            ],
             ['users', tr.adminTabUsers],
             ...(isPrimaryOwner
               ? ([['homepage', tr.adminTabHomepage]] as [AdminTab, string][])
@@ -273,7 +376,9 @@ export function AdminDashboardScreen({
             className={`min-h-[40px] rounded-xl px-4 text-xs font-bold whitespace-nowrap ${
               tab === key
                 ? 'bg-[#14532d] text-white'
-                : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                : key === 'transport' && totalPendingTransport > 0
+                  ? 'border border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                  : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
             }`}
           >
             {label}
@@ -337,6 +442,9 @@ export function AdminDashboardScreen({
                   </h3>
                   <p className="text-xs text-stone-500">
                     {translateCategory(lang, shop.category)} ·{' '}
+                    {shop.areaName && shop.districtName
+                      ? `${shop.areaName}, ${shop.districtName} · `
+                      : 'Location unassigned · '}
                     {shop.distanceMeters}m · +{shop.whatsapp} ·{' '}
                     {tr.productsCount(shop.items.length || shop.itemCount || 0)}
                   </p>
@@ -758,6 +866,31 @@ export function AdminDashboardScreen({
             );
           })}
         </div>
+      )}
+
+      {/* TAB: LOCATIONS & DISTRICTS MANAGEMENT */}
+      {tab === 'locations' && (
+        <AdminLocationManager
+          lang={lang}
+          districts={districts}
+          areas={areas}
+          hasRemoteLocations={hasRemoteLocations}
+          shops={shops}
+          onRequestConfirm={onRequestConfirm}
+        />
+      )}
+
+      {/* TAB: TRANSPORT MANAGEMENT */}
+      {tab === 'transport' && (
+        <AdminTransportPanel
+          lang={lang}
+          currentUser={currentUser}
+          transportSettings={transportSettings}
+          vehicleCategories={vehicleCategories}
+          drivers={drivers}
+          vehicles={vehicles}
+          onRequestConfirm={onRequestConfirm}
+        />
       )}
 
       {/* TAB 5: PRIMARY SUPER ADMIN HOMEPAGE CONTROL */}

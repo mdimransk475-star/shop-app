@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Grid2x2, Search, X } from 'lucide-react';
+import { Grid2x2, MapPin, Search, X } from 'lucide-react';
 import { CATEGORIES, SHOP_CATEGORY_IMAGES } from '../config/appConfig';
 import { getTranslator, translateCategory } from '../i18n/translations';
 import {
@@ -8,9 +8,19 @@ import {
   MarketplaceCategory,
   ProductItem,
   RadiusMetersOption,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
+  UserSelectedLocation,
 } from '../types/parchi';
-import { isShopVisibleToCustomers } from '../utils/helpers';
+import {
+  doesShopMatchLocation,
+  isShopVisibleToCustomers,
+} from '../utils/helpers';
+import {
+  AreaSelectorControl,
+  formatSelectedLocationLabel,
+} from './AreaSelectorControl';
 import { ProductCard } from './ProductCard';
 import { ShopCard } from './ShopCard';
 
@@ -21,8 +31,12 @@ interface CategoriesScreenProps {
   customCategories: MarketplaceCategory[];
   selectedCategory: Category;
   radiusMeters: RadiusMetersOption;
+  districts: ServiceDistrict[];
+  areas: ServiceArea[];
+  selectedLocation: UserSelectedLocation;
   activeShopId: string | null;
   cart: Record<string, number>;
+  onSelectLocation: (next: UserSelectedLocation) => void;
   onSelectCategory: (cat: Category) => void;
   onOpenShop: (shopId: string) => void;
   onInspectProduct: (item: ProductItem, shop?: Shop) => void;
@@ -37,8 +51,12 @@ export function CategoriesScreen({
   customCategories,
   selectedCategory,
   radiusMeters,
+  districts,
+  areas,
+  selectedLocation,
   activeShopId,
   cart,
+  onSelectLocation,
   onSelectCategory,
   onOpenShop,
   onInspectProduct,
@@ -48,17 +66,26 @@ export function CategoriesScreen({
   const tr = getTranslator(lang);
   const [subCategoryFilter, setSubCategoryFilter] = useState<string>('ALL');
   const [query, setQuery] = useState('');
+  const [areaModalOpen, setAreaModalOpen] = useState(false);
+
+  const selectedAreaLabel = formatSelectedLocationLabel(
+    selectedLocation,
+    districts,
+    areas,
+    lang
+  );
 
   const nearbyShops = useMemo(
     () =>
       shops
         .filter(
           (s) =>
+            doesShopMatchLocation(s, selectedLocation) &&
             Number(s.distanceMeters) <= radiusMeters &&
             isShopVisibleToCustomers(s)
         )
         .sort((a, b) => a.distanceMeters - b.distanceMeters),
-    [shops, radiusMeters]
+    [shops, selectedLocation, radiusMeters]
   );
 
   const nearbyById = useMemo(() => {
@@ -78,6 +105,8 @@ export function CategoriesScreen({
           !q ||
           s.name.toLowerCase().includes(q) ||
           s.category.toLowerCase().includes(q) ||
+          (s.areaName || '').toLowerCase().includes(q) ||
+          (s.districtName || '').toLowerCase().includes(q) ||
           (s.landmark || '').toLowerCase().includes(q);
         return catOk && qOk;
       }),
@@ -131,6 +160,28 @@ export function CategoriesScreen({
 
   return (
     <div className="space-y-6">
+      {/* Compact Selected Area Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200/80 bg-white px-3.5 py-2 shadow-2xs">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <AreaSelectorControl
+            lang={lang}
+            districts={districts}
+            areas={areas}
+            selectedLocation={selectedLocation}
+            onSelectLocation={onSelectLocation}
+            externalOpen={areaModalOpen}
+            onExternalOpenChange={setAreaModalOpen}
+            compact
+          />
+          <span className="truncate text-xs text-stone-500">
+            {tr.showingShopsForArea(selectedAreaLabel)}
+          </span>
+        </div>
+        <span className="font-mono-nums text-[11px] font-bold text-[#14532d]">
+          {nearbyShops.length} {tr.shopCatalogLabel}
+        </span>
+      </div>
+
       {/* Category Picker Grid */}
       <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_8px_rgba(17,28,22,0.04)] sm:p-5 space-y-4">
         <div className="relative">
@@ -280,7 +331,27 @@ export function CategoriesScreen({
           </span>
         </div>
 
-        {matchingProducts.length === 0 ? (
+        {nearbyShops.length === 0 ? (
+          <div className="rounded-3xl border border-stone-200 bg-white p-8 text-center shadow-2xs">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#eef6f1] text-[#14532d]">
+              <MapPin className="h-6 w-6" />
+            </div>
+            <h3 className="font-display text-base font-bold text-stone-900">
+              {tr.noShopsInSelectedAreaTitle(selectedAreaLabel)}
+            </h3>
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-stone-600 sm:text-sm">
+              {tr.noShopsInSelectedAreaGuide}
+            </p>
+            <button
+              type="button"
+              onClick={() => setAreaModalOpen(true)}
+              className="mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
+            >
+              <MapPin className="h-3.5 w-3.5" />
+              <span>{tr.changeAreaBtn}</span>
+            </button>
+          </div>
+        ) : matchingProducts.length === 0 ? (
           <div className="rounded-2xl border border-stone-200 bg-white p-8 text-center text-sm text-stone-600">
             {tr.noShopsInCat(
               subCategoryFilter !== 'ALL'

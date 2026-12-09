@@ -75,6 +75,10 @@ service cloud.firestore {
           'name',
           'category',
           'distanceMeters',
+          'districtId',
+          'districtName',
+          'areaId',
+          'areaName',
           'landmark',
           'deliveryInfo',
           'whatsapp',
@@ -95,6 +99,10 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.category is string && isValidCategory(data.category) &&
         data.distanceMeters is int && data.distanceMeters >= 1 && data.distanceMeters <= 5000 &&
+        (!('districtId' in data) || isValidId(data.districtId)) &&
+        (!('districtName' in data) || (data.districtName is string && data.districtName.size() >= 1 && data.districtName.size() <= 80)) &&
+        (!('areaId' in data) || isValidId(data.areaId)) &&
+        (!('areaName' in data) || (data.areaName is string && data.areaName.size() >= 1 && data.areaName.size() <= 80)) &&
         (!('landmark' in data) || (data.landmark is string && data.landmark.size() <= 160)) &&
         (!('deliveryInfo' in data) || (data.deliveryInfo is string && data.deliveryInfo.size() <= 120)) &&
         data.whatsapp is string && data.whatsapp.size() == 12 && data.whatsapp.matches('^91\\d{10}$') &&
@@ -110,6 +118,78 @@ service cloud.firestore {
         (!('photoStoragePath' in data) || (data.photoStoragePath is string && data.photoStoragePath.size() <= 300)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidDistrict(data) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'nameBn',
+          'state',
+          'enabled',
+          'sortOrder',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'name',
+          'nameBn',
+          'state',
+          'enabled',
+          'sortOrder',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.nameBn is string && data.nameBn.size() <= 80 &&
+        data.state is string && data.state.size() <= 80 &&
+        data.enabled is bool &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidServiceArea(data) {
+      return data.keys().hasAll([
+          'id',
+          'districtId',
+          'districtName',
+          'name',
+          'nameBn',
+          'pincode',
+          'enabled',
+          'sortOrder',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'districtId',
+          'districtName',
+          'name',
+          'nameBn',
+          'pincode',
+          'enabled',
+          'sortOrder',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.districtId) &&
+        data.districtName is string && data.districtName.size() >= 1 && data.districtName.size() <= 80 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.nameBn is string && data.nameBn.size() <= 80 &&
+        data.pincode is string && data.pincode.size() <= 10 &&
+        data.enabled is bool &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isAuthorizedShopLocation(districtId, areaId) {
+      return isValidId(districtId) &&
+        isValidId(areaId) &&
+        exists(/databases/$(database)/documents/districts/$(districtId)) &&
+        get(/databases/$(database)/documents/districts/$(districtId)).data.enabled == true &&
+        exists(/databases/$(database)/documents/areas/$(areaId)) &&
+        get(/databases/$(database)/documents/areas/$(areaId)).data.enabled == true &&
+        get(/databases/$(database)/documents/areas/$(areaId)).data.districtId == districtId;
     }
 
     function isValidShopSecret(data) {
@@ -288,6 +368,7 @@ service cloud.firestore {
           'photoURL',
           'role',
           'isBlocked',
+          'selectedLocation',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -297,6 +378,15 @@ service cloud.firestore {
         (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1000)) &&
         data.role is string && data.role in ['customer', 'shopkeeper', 'admin'] &&
         data.isBlocked is bool &&
+        (!('selectedLocation' in data) || (
+          data.selectedLocation is map &&
+          data.selectedLocation.keys().hasAll(['districtId', 'districtName', 'areaId', 'areaName']) &&
+          data.selectedLocation.keys().hasOnly(['districtId', 'districtName', 'areaId', 'areaName']) &&
+          isValidId(data.selectedLocation.districtId) &&
+          data.selectedLocation.districtName is string && data.selectedLocation.districtName.size() >= 1 && data.selectedLocation.districtName.size() <= 80 &&
+          isValidId(data.selectedLocation.areaId) &&
+          data.selectedLocation.areaName is string && data.selectedLocation.areaName.size() >= 1 && data.selectedLocation.areaName.size() <= 80
+        )) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -477,6 +567,7 @@ service cloud.firestore {
               'displayName',
               'photoURL',
               'role',
+              'selectedLocation',
               'updatedAt'
             ])
           ) ||
@@ -487,6 +578,7 @@ service cloud.firestore {
               'photoURL',
               'role',
               'isBlocked',
+              'selectedLocation',
               'updatedAt'
             ])
           )
@@ -506,6 +598,28 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(categoryId);
     }
 
+    // Authorized Districts & Service Areas (public read, admin-only write)
+    match /districts/{districtId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(districtId) &&
+        isValidDistrict(incoming()) &&
+        incoming().id == districtId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(districtId);
+    }
+
+    match /areas/{areaId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(areaId) &&
+        isValidServiceArea(incoming()) &&
+        incoming().id == areaId &&
+        existsAfter(/databases/$(database)/documents/districts/$(incoming().districtId)) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(areaId);
+    }
+
     // Connection check doc
     match /test/connection {
       allow get: if true;
@@ -517,7 +631,7 @@ service cloud.firestore {
       allow get, list: if true;
     }
 
-    // Shops public storefront (writes strictly restricted to verified owner/admin)
+    // Shops public storefront (writes strictly restricted to verified owner/admin; locations must be authorized)
     match /shops/{shopId} {
       allow get, list: if true;
 
@@ -527,6 +641,11 @@ service cloud.firestore {
         isNotBlocked() &&
         incoming().id == shopId &&
         incoming().ownerUid == request.auth.uid &&
+        'districtId' in incoming() &&
+        'districtName' in incoming() &&
+        'areaId' in incoming() &&
+        'areaName' in incoming() &&
+        isAuthorizedShopLocation(incoming().districtId, incoming().areaId) &&
         (!('isFeatured' in incoming()) || incoming().isFeatured == false) &&
         (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'approved') &&
         incoming().createdAt == request.time &&
@@ -541,6 +660,21 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
+          !incoming().diff(existing()).affectedKeys().hasAny([
+            'districtId',
+            'districtName',
+            'areaId',
+            'areaName'
+          ]) ||
+          (
+            'districtId' in incoming() &&
+            'districtName' in incoming() &&
+            'areaId' in incoming() &&
+            'areaName' in incoming() &&
+            isAuthorizedShopLocation(incoming().districtId, incoming().areaId)
+          )
+        ) &&
+        (
           (
             existing().ownerUid == request.auth.uid &&
             (
@@ -548,6 +682,10 @@ service cloud.firestore {
                 'name',
                 'category',
                 'distanceMeters',
+                'districtId',
+                'districtName',
+                'areaId',
+                'areaName',
                 'landmark',
                 'deliveryInfo',
                 'whatsapp',
@@ -568,6 +706,10 @@ service cloud.firestore {
               'name',
               'category',
               'distanceMeters',
+              'districtId',
+              'districtName',
+              'areaId',
+              'areaName',
               'landmark',
               'deliveryInfo',
               'whatsapp',
@@ -771,6 +913,639 @@ service cloud.firestore {
       allow delete: if isPrimarySuperAdmin() &&
         isValidId(configId) &&
         configId in ['homepage_published', 'homepage_draft'];
+    }
+
+    // ===== RIDE & TRANSPORT MODULE (Strictly Separate from Shopping) =====
+
+    function isValidRideStatus(st) {
+      return st in ['requested', 'accepted', 'arriving', 'started', 'completed', 'cancelled'];
+    }
+
+    function isApprovedDriver(uid) {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/drivers/$(uid)) &&
+        get(/databases/$(database)/documents/drivers/$(uid)).data.approvalStatus == 'approved';
+    }
+
+    function isValidTransportSettings(data) {
+      return data.keys().hasAll([
+          'id',
+          'serviceEnabled',
+          'allowCustomerCancelBeforeStatus',
+          'cancellationNote',
+          'cancellationNoteBn',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'serviceEnabled',
+          'allowCustomerCancelBeforeStatus',
+          'cancellationNote',
+          'cancellationNoteBn',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.id == 'global' &&
+        data.serviceEnabled is bool &&
+        data.allowCustomerCancelBeforeStatus is string &&
+        data.allowCustomerCancelBeforeStatus in ['requested', 'accepted', 'arriving'] &&
+        data.cancellationNote is string && data.cancellationNote.size() <= 500 &&
+        data.cancellationNoteBn is string && data.cancellationNoteBn.size() <= 500 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVehicleCategory(data) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'labelBn',
+          'description',
+          'descriptionBn',
+          'imageUrl',
+          'imageStoragePath',
+          'baseFare',
+          'perKmRate',
+          'minimumFare',
+          'maxPassengers',
+          'sortOrder',
+          'enabled',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'name',
+          'labelBn',
+          'description',
+          'descriptionBn',
+          'imageUrl',
+          'imageStoragePath',
+          'baseFare',
+          'perKmRate',
+          'minimumFare',
+          'maxPassengers',
+          'sortOrder',
+          'enabled',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.labelBn is string && data.labelBn.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.descriptionBn is string && data.descriptionBn.size() <= 300 &&
+        data.imageUrl is string && data.imageUrl.size() <= 200000 &&
+        data.imageStoragePath is string && data.imageStoragePath.size() <= 300 &&
+        data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 50000 &&
+        data.perKmRate is number && data.perKmRate >= 0 && data.perKmRate <= 5000 &&
+        data.minimumFare is number && data.minimumFare >= 0 && data.minimumFare <= 50000 &&
+        data.maxPassengers is int && data.maxPassengers >= 1 && data.maxPassengers <= 25 &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100 &&
+        data.enabled is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'fullName',
+          'phone',
+          'email',
+          'profilePhotoUrl',
+          'profilePhotoStoragePath',
+          'licenceNumber',
+          'licencePhotoUrl',
+          'licencePhotoStoragePath',
+          'vehicleType',
+          'approvalStatus',
+          'rejectionReason',
+          'isOnline',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'fullName',
+          'phone',
+          'email',
+          'profilePhotoUrl',
+          'profilePhotoStoragePath',
+          'licenceNumber',
+          'licencePhotoUrl',
+          'licencePhotoStoragePath',
+          'vehicleType',
+          'approvalStatus',
+          'rejectionReason',
+          'isOnline',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.phone is string && data.phone.size() == 10 && data.phone.matches('^\\d{10}$') &&
+        data.email is string && data.email.size() <= 160 &&
+        data.profilePhotoUrl is string && data.profilePhotoUrl.size() <= 200000 &&
+        data.profilePhotoStoragePath is string && data.profilePhotoStoragePath.size() <= 300 &&
+        data.licenceNumber is string && data.licenceNumber.size() >= 3 && data.licenceNumber.size() <= 60 &&
+        data.licencePhotoUrl is string && data.licencePhotoUrl.size() <= 200000 &&
+        data.licencePhotoStoragePath is string && data.licencePhotoStoragePath.size() <= 300 &&
+        data.vehicleType is string && data.vehicleType.size() >= 1 && data.vehicleType.size() <= 64 &&
+        data.approvalStatus is string && isValidApprovalStatus(data.approvalStatus) &&
+        data.rejectionReason is string && data.rejectionReason.size() <= 300 &&
+        data.isOnline is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverVehicle(data) {
+      return data.keys().hasAll([
+          'id',
+          'driverUid',
+          'driverDisplayName',
+          'driverPhotoUrl',
+          'vehicleType',
+          'modelName',
+          'regNumber',
+          'seats',
+          'photoUrl',
+          'photoStoragePath',
+          'isAvailable',
+          'approvalStatus',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'driverUid',
+          'driverDisplayName',
+          'driverPhotoUrl',
+          'vehicleType',
+          'modelName',
+          'regNumber',
+          'seats',
+          'photoUrl',
+          'photoStoragePath',
+          'isAvailable',
+          'approvalStatus',
+          'rejectionReason',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.driverUid) &&
+        data.driverDisplayName is string && data.driverDisplayName.size() >= 1 && data.driverDisplayName.size() <= 120 &&
+        data.driverPhotoUrl is string && data.driverPhotoUrl.size() <= 200000 &&
+        data.vehicleType is string && data.vehicleType.size() >= 1 && data.vehicleType.size() <= 64 &&
+        data.modelName is string && data.modelName.size() >= 1 && data.modelName.size() <= 100 &&
+        data.regNumber is string && data.regNumber.size() >= 2 && data.regNumber.size() <= 32 &&
+        data.seats is int && data.seats >= 1 && data.seats <= 25 &&
+        data.photoUrl is string && data.photoUrl.size() <= 200000 &&
+        data.photoStoragePath is string && data.photoStoragePath.size() <= 300 &&
+        data.isAvailable is bool &&
+        data.approvalStatus is string && isValidApprovalStatus(data.approvalStatus) &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRideBooking(data) {
+      return data.keys().hasAll([
+          'bookingId',
+          'customerUid',
+          'customerName',
+          'customerPhone',
+          'vehicleType',
+          'vehicleTypeName',
+          'requestedVehicleId',
+          'pickupLocationName',
+          'pickupAddress',
+          'pickupLat',
+          'pickupLng',
+          'destinationLocationName',
+          'destinationAddress',
+          'destinationLat',
+          'destinationLng',
+          'distanceKm',
+          'durationMinutes',
+          'estimatedFare',
+          'fareSummary',
+          'passengers',
+          'scheduleMode',
+          'scheduledFor',
+          'notes',
+          'status',
+          'driverUid',
+          'driverName',
+          'driverPhone',
+          'vehicleId',
+          'vehicleModel',
+          'vehicleRegNumber',
+          'vehiclePhotoUrl',
+          'cancelledBy',
+          'cancellationReason',
+          'statusUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'bookingId',
+          'customerUid',
+          'customerName',
+          'customerPhone',
+          'vehicleType',
+          'vehicleTypeName',
+          'requestedVehicleId',
+          'pickupLocationName',
+          'pickupAddress',
+          'pickupLat',
+          'pickupLng',
+          'destinationLocationName',
+          'destinationAddress',
+          'destinationLat',
+          'destinationLng',
+          'distanceKm',
+          'durationMinutes',
+          'estimatedFare',
+          'fareSummary',
+          'passengers',
+          'scheduleMode',
+          'scheduledFor',
+          'notes',
+          'status',
+          'driverUid',
+          'driverName',
+          'driverPhone',
+          'vehicleId',
+          'vehicleModel',
+          'vehicleRegNumber',
+          'vehiclePhotoUrl',
+          'cancelledBy',
+          'cancellationReason',
+          'statusUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.bookingId) &&
+        isValidId(data.customerUid) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerPhone is string && data.customerPhone.size() == 10 && data.customerPhone.matches('^\\d{10}$') &&
+        data.vehicleType is string && data.vehicleType.size() >= 1 && data.vehicleType.size() <= 64 &&
+        data.vehicleTypeName is string && data.vehicleTypeName.size() >= 1 && data.vehicleTypeName.size() <= 80 &&
+        data.requestedVehicleId is string && data.requestedVehicleId.size() <= 128 &&
+        data.pickupLocationName is string && data.pickupLocationName.size() >= 1 && data.pickupLocationName.size() <= 200 &&
+        data.pickupAddress is string && data.pickupAddress.size() >= 1 && data.pickupAddress.size() <= 240 &&
+        data.pickupLat is number && data.pickupLat >= -90 && data.pickupLat <= 90 &&
+        data.pickupLng is number && data.pickupLng >= -180 && data.pickupLng <= 180 &&
+        data.destinationLocationName is string && data.destinationLocationName.size() >= 1 && data.destinationLocationName.size() <= 200 &&
+        data.destinationAddress is string && data.destinationAddress.size() >= 1 && data.destinationAddress.size() <= 240 &&
+        data.destinationLat is number && data.destinationLat >= -90 && data.destinationLat <= 90 &&
+        data.destinationLng is number && data.destinationLng >= -180 && data.destinationLng <= 180 &&
+        data.distanceKm is number && data.distanceKm > 0 && data.distanceKm <= 500 &&
+        data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 1440 &&
+        data.estimatedFare is number && data.estimatedFare >= 0 && data.estimatedFare <= 200000 &&
+        data.fareSummary is string && data.fareSummary.size() >= 1 && data.fareSummary.size() <= 200 &&
+        data.passengers is int && data.passengers >= 1 && data.passengers <= 25 &&
+        data.scheduleMode is string && data.scheduleMode in ['now', 'later'] &&
+        data.scheduledFor is string && data.scheduledFor.size() <= 64 &&
+        data.notes is string && data.notes.size() <= 400 &&
+        data.status is string && isValidRideStatus(data.status) &&
+        data.driverUid is string && data.driverUid.size() <= 128 &&
+        data.driverName is string && data.driverName.size() <= 120 &&
+        data.driverPhone is string && data.driverPhone.size() <= 20 &&
+        data.vehicleId is string && data.vehicleId.size() <= 128 &&
+        data.vehicleModel is string && data.vehicleModel.size() <= 100 &&
+        data.vehicleRegNumber is string && data.vehicleRegNumber.size() <= 32 &&
+        data.vehiclePhotoUrl is string && data.vehiclePhotoUrl.size() <= 200000 &&
+        data.cancelledBy is string && data.cancelledBy in ['', 'customer', 'driver', 'admin'] &&
+        data.cancellationReason is string && data.cancellationReason.size() <= 300 &&
+        data.statusUpdatedAt is string && data.statusUpdatedAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function canCustomerCancelCurrentRideStatus() {
+      return (
+        !exists(/databases/$(database)/documents/transport_settings/global) &&
+        existing().status in ['requested', 'accepted', 'arriving']
+      ) || (
+        exists(/databases/$(database)/documents/transport_settings/global) &&
+        (
+          (get(/databases/$(database)/documents/transport_settings/global).data.allowCustomerCancelBeforeStatus == 'requested' && existing().status == 'requested') ||
+          (get(/databases/$(database)/documents/transport_settings/global).data.allowCustomerCancelBeforeStatus == 'accepted' && existing().status in ['requested', 'accepted']) ||
+          (get(/databases/$(database)/documents/transport_settings/global).data.allowCustomerCancelBeforeStatus == 'arriving' && existing().status in ['requested', 'accepted', 'arriving'])
+        )
+      );
+    }
+
+    match /transport_settings/{settingId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'global' &&
+        isValidTransportSettings(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /vehicle_categories/{categoryId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(categoryId) &&
+        isValidVehicleCategory(incoming()) &&
+        incoming().id == categoryId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /drivers/{driverUid} {
+      allow get: if isVerified() &&
+        isValidId(driverUid) &&
+        (request.auth.uid == driverUid || isAdmin());
+      allow list: if isVerified() &&
+        (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(driverUid) &&
+        isValidDriverProfile(incoming()) &&
+        isNotBlocked() &&
+        request.auth.uid == driverUid &&
+        incoming().uid == driverUid &&
+        incoming().approvalStatus == 'pending' &&
+        incoming().rejectionReason == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(driverUid) &&
+        isValidDriverProfile(incoming()) &&
+        isNotBlocked() &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            request.auth.uid == driverUid &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().rejectionReason == existing().rejectionReason &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName',
+              'phone',
+              'email',
+              'profilePhotoUrl',
+              'profilePhotoStoragePath',
+              'licenceNumber',
+              'licencePhotoUrl',
+              'licencePhotoStoragePath',
+              'vehicleType',
+              'isOnline',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            request.auth.uid == driverUid &&
+            existing().approvalStatus == 'rejected' &&
+            incoming().approvalStatus == 'pending' &&
+            incoming().rejectionReason == '' &&
+            incoming().isOnline == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName',
+              'phone',
+              'email',
+              'profilePhotoUrl',
+              'profilePhotoStoragePath',
+              'licenceNumber',
+              'licencePhotoUrl',
+              'licencePhotoStoragePath',
+              'vehicleType',
+              'approvalStatus',
+              'rejectionReason',
+              'isOnline',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isPrimarySuperAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'approvalStatus',
+              'rejectionReason',
+              'isOnline',
+              'vehicleType',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified() &&
+        isValidId(driverUid) &&
+        (request.auth.uid == driverUid || isPrimarySuperAdmin());
+    }
+
+    match /vehicles/{vehicleId} {
+      allow get, list: if true;
+
+      allow create: if isVerified() &&
+        isValidId(vehicleId) &&
+        isValidDriverVehicle(incoming()) &&
+        isNotBlocked() &&
+        incoming().id == vehicleId &&
+        incoming().driverUid == request.auth.uid &&
+        incoming().approvalStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(vehicleId) &&
+        isValidDriverVehicle(incoming()) &&
+        isNotBlocked() &&
+        incoming().id == existing().id &&
+        incoming().driverUid == existing().driverUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().driverUid == request.auth.uid &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driverDisplayName',
+              'driverPhotoUrl',
+              'vehicleType',
+              'modelName',
+              'regNumber',
+              'seats',
+              'photoUrl',
+              'photoStoragePath',
+              'isAvailable',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            existing().driverUid == request.auth.uid &&
+            existing().approvalStatus == 'rejected' &&
+            incoming().approvalStatus == 'pending' &&
+            incoming().rejectionReason == '' &&
+            incoming().isAvailable == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driverDisplayName',
+              'driverPhotoUrl',
+              'vehicleType',
+              'modelName',
+              'regNumber',
+              'seats',
+              'photoUrl',
+              'photoStoragePath',
+              'approvalStatus',
+              'rejectionReason',
+              'isAvailable',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isPrimarySuperAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driverDisplayName',
+              'driverPhotoUrl',
+              'vehicleType',
+              'modelName',
+              'regNumber',
+              'seats',
+              'photoUrl',
+              'photoStoragePath',
+              'isAvailable',
+              'approvalStatus',
+              'rejectionReason',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified() &&
+        isValidId(vehicleId) &&
+        (existing().driverUid == request.auth.uid || isPrimarySuperAdmin());
+    }
+
+    match /ride_bookings/{bookingId} {
+      allow get: if isVerified() &&
+        isValidId(bookingId) &&
+        (
+          existing().customerUid == request.auth.uid ||
+          existing().driverUid == request.auth.uid ||
+          (existing().status == 'requested' && isApprovedDriver(request.auth.uid)) ||
+          isAdmin()
+        );
+
+      allow list: if isVerified() &&
+        (
+          resource.data.customerUid == request.auth.uid ||
+          resource.data.driverUid == request.auth.uid ||
+          (resource.data.status == 'requested' && isApprovedDriver(request.auth.uid)) ||
+          isAdmin()
+        );
+
+      allow create: if isVerified() &&
+        isValidId(bookingId) &&
+        isValidRideBooking(incoming()) &&
+        isNotBlocked() &&
+        incoming().bookingId == bookingId &&
+        incoming().customerUid == request.auth.uid &&
+        incoming().status == 'requested' &&
+        incoming().driverUid == '' &&
+        incoming().driverName == '' &&
+        incoming().driverPhone == '' &&
+        incoming().vehicleId == '' &&
+        incoming().vehicleModel == '' &&
+        incoming().vehicleRegNumber == '' &&
+        incoming().vehiclePhotoUrl == '' &&
+        incoming().cancelledBy == '' &&
+        incoming().cancellationReason == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          !exists(/databases/$(database)/documents/transport_settings/global) ||
+          get(/databases/$(database)/documents/transport_settings/global).data.serviceEnabled == true
+        );
+
+      allow update: if isVerified() &&
+        isValidId(bookingId) &&
+        isValidRideBooking(incoming()) &&
+        isNotBlocked() &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().customerUid == existing().customerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isApprovedDriver(request.auth.uid) &&
+            existing().status == 'requested' &&
+            existing().driverUid == '' &&
+            incoming().status == 'accepted' &&
+            incoming().driverUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'driverUid',
+              'driverName',
+              'driverPhone',
+              'vehicleId',
+              'vehicleModel',
+              'vehicleRegNumber',
+              'vehiclePhotoUrl',
+              'statusUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isApprovedDriver(request.auth.uid) &&
+            existing().driverUid == request.auth.uid &&
+            incoming().driverUid == existing().driverUid &&
+            (
+              (existing().status == 'accepted' && incoming().status in ['arriving', 'started', 'cancelled']) ||
+              (existing().status == 'arriving' && incoming().status in ['started', 'cancelled']) ||
+              (existing().status == 'started' && incoming().status == 'completed')
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'cancelledBy',
+              'cancellationReason',
+              'statusUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            existing().customerUid == request.auth.uid &&
+            incoming().driverUid == existing().driverUid &&
+            canCustomerCancelCurrentRideStatus() &&
+            incoming().status == 'cancelled' &&
+            incoming().cancelledBy == 'customer' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'cancelledBy',
+              'cancellationReason',
+              'statusUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'driverUid',
+              'driverName',
+              'driverPhone',
+              'vehicleId',
+              'vehicleModel',
+              'vehicleRegNumber',
+              'vehiclePhotoUrl',
+              'estimatedFare',
+              'fareSummary',
+              'cancelledBy',
+              'cancellationReason',
+              'statusUpdatedAt',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(bookingId);
     }
   }
 }

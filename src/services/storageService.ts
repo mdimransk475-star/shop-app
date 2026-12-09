@@ -437,3 +437,140 @@ export async function deleteHomepageImageFromStorage(
   }
 }
 
+export interface UploadTransportAssetParams {
+  file: File;
+  kind: 'driver_profile' | 'driver_licence' | 'vehicle_photo' | 'category_photo';
+  driverUid?: string;
+  vehicleId?: string;
+  categoryId?: string;
+  lang: Language;
+  onProgress?: (percent: number) => void;
+}
+
+export async function uploadTransportAssetToStorage({
+  file,
+  kind,
+  driverUid,
+  vehicleId,
+  categoryId,
+  lang,
+  onProgress,
+}: UploadTransportAssetParams): Promise<{ url: string; storagePath: string }> {
+  const validationErr = validateProductImageFile(file, lang);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+
+  const user = auth.currentUser;
+  if (!user) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'ছবি আপলোড করতে আগে Google দিয়ে সাইন ইন করুন।'
+          : 'Please sign in with Google first to upload transport images.'
+      ),
+      { code: 'storage/unauthenticated' }
+    );
+  }
+  if (!user.emailVerified) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'ছবি আপলোড করতে ভেরিফায়েড Google অ্যাকাউন্ট প্রয়োজন।'
+          : 'A verified Google account is required to upload transport images.'
+      ),
+      { code: 'storage/unauthorized' }
+    );
+  }
+
+  if (
+    kind === 'category_photo' &&
+    user.email !== APP_ADMIN_EMAIL
+  ) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'কেবলমাত্র Primary Super Admin গাড়ির ক্যাটাগরি ছবি আপলোড করতে পারবেন।'
+          : 'Only the Primary Super Admin can upload vehicle category photos.'
+      ),
+      { code: 'storage/unauthorized' }
+    );
+  }
+
+  await user.getIdToken();
+
+  const { blob, contentType } = await optimizeProductImageToBlob(
+    file,
+    1200,
+    0.85
+  );
+
+  const unique = `${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+  const owner = safeSegment(driverUid || user.uid, user.uid);
+
+  let storagePath = '';
+  if (kind === 'driver_profile') {
+    storagePath = `transport/drivers/${owner}/profile/avatar_${unique}.jpg`;
+  } else if (kind === 'driver_licence') {
+    storagePath = `transport/drivers/${owner}/licence/dl_${unique}.jpg`;
+  } else if (kind === 'vehicle_photo') {
+    storagePath = `transport/vehicles/${owner}/${safeSegment(
+      vehicleId || 'veh',
+      'veh'
+    )}/veh_${unique}.jpg`;
+  } else {
+    storagePath = `transport/categories/${safeSegment(
+      categoryId || 'cat',
+      'cat'
+    )}_${unique}.jpg`;
+  }
+
+  const storageRef = ref(storage, storagePath);
+
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, blob, {
+      contentType,
+      cacheControl: 'public,max-age=31536000',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          const pct = Math.round(
+            (snapshot.bytesTransferred / snapshot.totalBytes) * 100
+          );
+          onProgress(pct);
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve({ url, storagePath });
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function deleteTransportAssetFromStorage(
+  storagePath?: string
+): Promise<void> {
+  if (!storagePath || !storagePath.startsWith('transport/')) return;
+  try {
+    await deleteObject(ref(storage, storagePath));
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code: unknown }).code)
+        : '';
+    if (code === 'storage/object-not-found') return;
+    console.warn('Could not delete old transport asset from Storage:', err);
+  }
+}
+

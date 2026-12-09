@@ -53,5 +53,71 @@ service firebase.storage {
         && request.auth.token.email_verified == true
         && request.auth.token.email == 'mdimransk475@gmail.com';
     }
+
+    // Driver public avatar photos (used on vehicle & ride assignment cards)
+    match /transport/drivers/{driverUid}/profile/{fileName} {
+      allow read: if true;
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com')
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com');
+    }
+
+    // Driver private verification documents (Driving Licence — readable ONLY by driver and Primary Super Admin)
+    match /transport/drivers/{driverUid}/licence/{fileName} {
+      allow read: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com');
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com')
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com');
+    }
+
+    // Vehicle photos uploaded by verified drivers or Primary Super Admin
+    match /transport/vehicles/{driverUid}/{vehicleId}/{fileName} {
+      allow read: if true;
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com')
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == driverUid || request.auth.token.email == 'mdimransk475@gmail.com');
+    }
+
+    // Vehicle category photos managed exclusively by Primary Super Admin
+    match /transport/categories/{fileName} {
+      allow read: if true;
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'mdimransk475@gmail.com'
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'mdimransk475@gmail.com';
+    }
   }
 }

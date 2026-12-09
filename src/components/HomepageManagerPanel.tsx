@@ -90,6 +90,8 @@ const CTA_TARGETS: [HomepageCtaTarget, string][] = [
   ['offers', 'Special Offers Section'],
   ['categories', 'Categories Page'],
   ['orders', 'Customer Orders Page'],
+  ['rides', 'Ride & Transport Booking Page'],
+  ['driver', 'Driver Portal'],
   ['shopkeeper', 'Shopkeeper Portal'],
   ['custom_shop', 'Specific Shop Page'],
 ];
@@ -101,6 +103,7 @@ const BUILTIN_FEATURE_LABELS: [keyof Omit<HomepageFeatureFlags, 'customFeatures'
   ['showAnnouncements', 'Scheduled Promotional Announcements'],
   ['showHeroBanner', 'Main Hero Promotional Banner'],
   ['showHeroShopkeeperCta', '"Add My Shop" CTA Button inside Hero'],
+  ['showTransportHub', 'A. Shopping & B. Ride & Transport Service Hub'],
   ['showPromoBanners', 'Additional Promotional Banners'],
   ['showOrderModeSelector', 'Home Delivery vs Direct Shop Selector'],
   ['showCategoryStrip', 'Popular Categories Strip'],

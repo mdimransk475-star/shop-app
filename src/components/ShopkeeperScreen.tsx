@@ -33,8 +33,11 @@ import {
   OrderStatus,
   ProductImage,
   ProductItem,
+  ServiceArea,
+  ServiceDistrict,
   Shop,
   ShopCategory,
+  UserSelectedLocation,
 } from '../types/parchi';
 import {
   copyTextToClipboard,
@@ -54,6 +57,10 @@ interface ShopkeeperScreenProps {
   lang: Language;
   shops: Shop[];
   categories: MarketplaceCategory[];
+  districts: ServiceDistrict[];
+  areas: ServiceArea[];
+  selectedLocation: UserSelectedLocation;
+  hasRemoteLocations: boolean;
   unlockedShops: string[];
   editorShopId: string | null;
   initialShowOnboarding: boolean;
@@ -413,6 +420,10 @@ export function ShopkeeperScreen({
   lang,
   shops,
   categories,
+  districts,
+  areas,
+  selectedLocation,
+  hasRemoteLocations,
   unlockedShops,
   editorShopId,
   initialShowOnboarding,
@@ -438,6 +449,22 @@ export function ShopkeeperScreen({
   const tr = getTranslator(lang);
   const hasShops = shops.length > 0;
 
+  const enabledDistricts = useMemo(
+    () =>
+      districts
+        .filter((d) => d.enabled)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)),
+    [districts]
+  );
+
+  const enabledAreas = useMemo(
+    () =>
+      areas
+        .filter((a) => a.enabled)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)),
+    [areas]
+  );
+
   const [showAddShopForm, setShowAddShopForm] = useState(
     () => !hasShops || initialShowOnboarding
   );
@@ -451,6 +478,23 @@ export function ShopkeeperScreen({
   const [newShopName, setNewShopName] = useState('');
   const [newShopCategory, setNewShopCategory] =
     useState<ShopCategory>('Kirana');
+  const [newShopDistrictId, setNewShopDistrictId] = useState<string>(
+    () => selectedLocation.districtId || enabledDistricts[0]?.id || ''
+  );
+  const [newShopAreaId, setNewShopAreaId] = useState<string>(() => {
+    if (
+      selectedLocation.areaId &&
+      selectedLocation.areaId !== 'all' &&
+      enabledAreas.some(
+        (a) =>
+          a.id === selectedLocation.areaId &&
+          a.districtId === selectedLocation.districtId
+      )
+    ) {
+      return selectedLocation.areaId;
+    }
+    return '';
+  });
   const [newShopDistance, setNewShopDistance] = useState('300');
   const [newShopLandmark, setNewShopLandmark] = useState('');
   const [newShopDelivery, setNewShopDelivery] = useState('');
@@ -484,6 +528,8 @@ export function ShopkeeperScreen({
   const [editShopName, setEditShopName] = useState('');
   const [editShopCategory, setEditShopCategory] =
     useState<ShopCategory>('Kirana');
+  const [editShopDistrictId, setEditShopDistrictId] = useState('');
+  const [editShopAreaId, setEditShopAreaId] = useState('');
   const [editShopDistance, setEditShopDistance] = useState('300');
   const [editShopLandmark, setEditShopLandmark] = useState('');
   const [editShopDelivery, setEditShopDelivery] = useState('');
@@ -567,6 +613,8 @@ export function ShopkeeperScreen({
     if (selectedShop) {
       setEditShopName(selectedShop.name);
       setEditShopCategory(selectedShop.category);
+      setEditShopDistrictId(selectedShop.districtId || '');
+      setEditShopAreaId(selectedShop.areaId || '');
       setEditShopDistance(String(selectedShop.distanceMeters));
       setEditShopLandmark(selectedShop.landmark || '');
       setEditShopDelivery(selectedShop.deliveryInfo || '');
@@ -585,6 +633,16 @@ export function ShopkeeperScreen({
       setEditShopNewPin('');
     }
   }, [selectedShop?.id, isUnlocked]);
+
+  const newShopDistrictAreas = useMemo(
+    () => enabledAreas.filter((a) => a.districtId === newShopDistrictId),
+    [enabledAreas, newShopDistrictId]
+  );
+
+  const editShopDistrictAreas = useMemo(
+    () => enabledAreas.filter((a) => a.districtId === editShopDistrictId),
+    [enabledAreas, editShopDistrictId]
+  );
 
   const mergedOrders = useMemo(() => {
     const byId = new Map<string, OrderRecord>();
@@ -612,11 +670,23 @@ export function ShopkeeperScreen({
     const dist = Math.round(Number(newShopDistance));
     const normalizedWa = normalizeIndianWhatsApp(newShopWhatsapp);
     const cleanPin = newShopPin.trim();
+    const distObj = enabledDistricts.find((d) => d.id === newShopDistrictId);
+    const areaObj = enabledAreas.find(
+      (a) => a.id === newShopAreaId && a.districtId === newShopDistrictId
+    );
 
     setNewShopWhatsapp(normalizedWa.slice(0, 12));
 
     if (!cleanName) {
       setNewShopBanner({ type: 'error', message: tr.errShopNameEmpty });
+      return;
+    }
+    if (!distObj || !areaObj) {
+      setNewShopBanner({ type: 'error', message: tr.errShopLocationRequired });
+      return;
+    }
+    if (!hasRemoteLocations && !isAdmin) {
+      setNewShopBanner({ type: 'error', message: tr.locationsNotSyncedWarning });
       return;
     }
     if (!Number.isFinite(dist) || dist <= 0) {
@@ -647,6 +717,10 @@ export function ShopkeeperScreen({
       name: cleanName,
       category: newShopCategory,
       distanceMeters: dist,
+      districtId: distObj.id,
+      districtName: distObj.name,
+      areaId: areaObj.id,
+      areaName: areaObj.name,
       landmark: newShopLandmark.trim(),
       deliveryInfo: newShopDelivery.trim() || 'Free delivery · 15-20 mins',
       description: newShopDescription.trim(),
@@ -756,10 +830,28 @@ export function ShopkeeperScreen({
     const cleanName = editShopName.trim();
     const dist = Math.round(Number(editShopDistance));
     const normalizedWa = normalizeIndianWhatsApp(editShopWhatsapp);
+    const distObj = enabledDistricts.find((d) => d.id === editShopDistrictId);
+    const areaObj = enabledAreas.find(
+      (a) => a.id === editShopAreaId && a.districtId === editShopDistrictId
+    );
     setEditShopWhatsapp(normalizedWa.slice(0, 12));
 
     if (!cleanName) {
       setShopDetailsBanner({ type: 'error', message: tr.errShopNameEmpty });
+      return;
+    }
+    if (!distObj || !areaObj) {
+      setShopDetailsBanner({
+        type: 'error',
+        message: tr.errShopLocationRequired,
+      });
+      return;
+    }
+    if (!hasRemoteLocations && !isAdmin) {
+      setShopDetailsBanner({
+        type: 'error',
+        message: tr.locationsNotSyncedWarning,
+      });
       return;
     }
     if (!Number.isFinite(dist) || dist <= 0) {
@@ -784,6 +876,10 @@ export function ShopkeeperScreen({
       name: cleanName,
       category: editShopCategory,
       distanceMeters: dist,
+      districtId: distObj.id,
+      districtName: distObj.name,
+      areaId: areaObj.id,
+      areaName: areaObj.name,
       landmark: editShopLandmark.trim(),
       deliveryInfo: editShopDelivery.trim() || 'Free delivery · 20 mins',
       description: editShopDescription.trim(),
@@ -1086,6 +1182,67 @@ export function ShopkeeperScreen({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label
+                  htmlFor="newShopDistrict"
+                  className="mb-1 block text-xs font-semibold text-stone-700"
+                >
+                  {tr.shopDistrictLabel}
+                </label>
+                <select
+                  id="newShopDistrict"
+                  value={newShopDistrictId}
+                  onChange={(e) => {
+                    const nextDist = e.target.value;
+                    setNewShopDistrictId(nextDist);
+                    const firstArea = enabledAreas.find(
+                      (a) => a.districtId === nextDist
+                    );
+                    setNewShopAreaId(firstArea?.id || '');
+                  }}
+                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                >
+                  <option value="">{tr.selectDistrictPh}</option>
+                  {enabledDistricts.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {lang === 'bn' && d.nameBn ? `${d.nameBn} (${d.name})` : d.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="newShopArea"
+                  className="mb-1 block text-xs font-semibold text-stone-700"
+                >
+                  {tr.shopAreaLabel}
+                </label>
+                <select
+                  id="newShopArea"
+                  value={newShopAreaId}
+                  onChange={(e) => setNewShopAreaId(e.target.value)}
+                  disabled={!newShopDistrictId || newShopDistrictAreas.length === 0}
+                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none disabled:bg-stone-50"
+                >
+                  <option value="">{tr.selectAreaPh}</option>
+                  {newShopDistrictAreas.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {lang === 'bn' && a.nameBn ? `${a.nameBn} (${a.name})` : a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {!hasRemoteLocations && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                {lang === 'bn'
+                  ? 'নোট: Firestore লোকেশন তালিকা এখনও সেটআপ হয়নি। অ্যাডমিন কনসোল → Locations থেকে জেলা/এলাকা প্রকাশ করলে নতুন দোকান সেভ হবে।'
+                  : 'Note: Service districts in Firestore are not initialized yet. An Admin must publish locations in Admin Console → Locations before saving new Firestore shops.'}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
                   htmlFor="newShopCategory"
                   className="mb-1 block text-xs font-semibold text-stone-700"
                 >
@@ -1349,12 +1506,18 @@ export function ShopkeeperScreen({
                   shop.distanceMeters <= MAX_RADIUS_METERS
                     ? `${shop.distanceMeters}m`
                     : `${shop.distanceMeters}m (>1 km hidden)`;
+                const locTag =
+                  shop.areaName && shop.districtName
+                    ? `${shop.areaName}, ${shop.districtName}`
+                    : lang === 'bn'
+                      ? 'এলাকা সেট করা নেই'
+                      : 'Location missing';
                 const statusTag = unlockedShops.includes(shop.id)
                   ? tr.unlocked
                   : tr.pinRequired;
                 return (
                   <option key={shop.id} value={shop.id}>
-                    {shop.name} ({rangeText}) — {statusTag}
+                    {shop.name} ({locTag} · {rangeText}) — {statusTag}
                   </option>
                 );
               })}
@@ -1517,6 +1680,72 @@ export function ShopkeeperScreen({
                       onChange={(e) => setEditShopName(e.target.value)}
                       className="min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
                     />
+                  </div>
+
+                  {(!selectedShop.districtId || !selectedShop.areaId) && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+                      {tr.legacyShopLocationMissing}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="editShopDistrict"
+                        className="mb-1 block text-xs font-semibold text-stone-700"
+                      >
+                        {tr.shopDistrictLabel}
+                      </label>
+                      <select
+                        id="editShopDistrict"
+                        value={editShopDistrictId}
+                        onChange={(e) => {
+                          const nextDist = e.target.value;
+                          setEditShopDistrictId(nextDist);
+                          const firstArea = enabledAreas.find(
+                            (a) => a.districtId === nextDist
+                          );
+                          setEditShopAreaId(firstArea?.id || '');
+                        }}
+                        className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                      >
+                        <option value="">{tr.selectDistrictPh}</option>
+                        {enabledDistricts.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {lang === 'bn' && d.nameBn
+                              ? `${d.nameBn} (${d.name})`
+                              : d.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="editShopArea"
+                        className="mb-1 block text-xs font-semibold text-stone-700"
+                      >
+                        {tr.shopAreaLabel}
+                      </label>
+                      <select
+                        id="editShopArea"
+                        value={editShopAreaId}
+                        onChange={(e) => setEditShopAreaId(e.target.value)}
+                        disabled={
+                          !editShopDistrictId ||
+                          editShopDistrictAreas.length === 0
+                        }
+                        className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none disabled:bg-stone-50"
+                      >
+                        <option value="">{tr.selectAreaPh}</option>
+                        {editShopDistrictAreas.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {lang === 'bn' && a.nameBn
+                              ? `${a.nameBn} (${a.name})`
+                              : a.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

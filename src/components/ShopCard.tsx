@@ -22,7 +22,11 @@ export function ShopCard({ lang, shop, onOpenShop }: ShopCardProps) {
 
   const isOpen = isShopOpenForOrders(shop);
   const count = shop.items.length || shop.itemCount || 0;
+  const locationLabel = [shop.areaName, shop.districtName]
+    .filter(Boolean)
+    .join(', ');
   const subParts = [translateCategory(lang, shop.category)];
+  if (locationLabel) subParts.push(locationLabel);
   if (shop.landmark) subParts.push(shop.landmark);
 
   return (
