@@ -26,6 +26,7 @@ import {
   auth,
   checkIsAdminUser,
   formatFirebaseErrorMessage,
+  isPrimaryAdminUser,
   signInWithGoogle,
   signOutGoogle,
 } from './firebase';
@@ -35,9 +36,12 @@ import {
   createShopInFirestore,
   deleteProductInFirestore,
   deleteShopInFirestore,
+  publishHomepageConfigInFirestore,
+  revertHomepageDraftInFirestore,
   sanitizeId,
   subscribeAllMarketplaceProducts,
   subscribeCategories,
+  subscribePublishedHomepageConfig,
   subscribeShopProducts,
   subscribeShops,
   updateProductInFirestore,
@@ -47,6 +51,7 @@ import {
 import { deleteShopPhotoFromStorage } from './services/storageService';
 import {
   Category,
+  HomepageConfig,
   Language,
   MarketplaceCategory,
   OrderMode,
@@ -65,6 +70,7 @@ import {
   saveShops,
   saveUnlockedShops,
 } from './utils/helpers';
+import { createDefaultHomepageConfig } from './utils/homepageConfig';
 
 interface ConfirmRequest {
   message: string;
@@ -130,6 +136,13 @@ export default function App() {
 
   const [confirmState, setConfirmState] = useState<ConfirmRequest | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [publishedHomepageConfig, setPublishedHomepageConfig] =
+    useState<HomepageConfig>(() =>
+      createDefaultHomepageConfig('homepage_published')
+    );
+  const [previewHomepageConfig, setPreviewHomepageConfig] =
+    useState<HomepageConfig | null>(null);
+  const [previewActionBusy, setPreviewActionBusy] = useState(false);
 
   const tr = getTranslator(lang);
 
@@ -140,10 +153,22 @@ export default function App() {
       if (user) {
         void checkIsAdminUser(user).then((flag) => setIsAdmin(flag));
         void upsertUserProfileInFirestore(user);
+        if (!isPrimaryAdminUser(user)) {
+          setPreviewHomepageConfig(null);
+        }
       } else {
         setIsAdmin(false);
+        setPreviewHomepageConfig(null);
         setScreen((prev) => (prev === 'admin' ? 'home' : prev));
       }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Real-time published homepage configuration listener (visible to all customers)
+  useEffect(() => {
+    const unsubscribe = subscribePublishedHomepageConfig((cfg) => {
+      setPublishedHomepageConfig(cfg);
     });
     return unsubscribe;
   }, []);
@@ -977,6 +1002,8 @@ export default function App() {
             lang={lang}
             shops={shops}
             marketplaceProducts={marketplaceProducts}
+            customCategories={categories}
+            homepageConfig={publishedHomepageConfig}
             activeShopId={activeShopId}
             cart={cart}
             selectedCategory={selectedCategory}
@@ -989,6 +1016,10 @@ export default function App() {
             onSelectCategory={setSelectedCategory}
             onOpenCategoriesPage={() => {
               setScreen('categories');
+              window.scrollTo(0, 0);
+            }}
+            onOpenOrders={() => {
+              setScreen('orders');
               window.scrollTo(0, 0);
             }}
             onOpenShop={handleOpenShop}
@@ -1136,14 +1167,150 @@ export default function App() {
         )}
 
         {screen === 'admin' && isAdmin && (
-          <AdminDashboardScreen
-            lang={lang}
-            currentUser={currentUser}
-            shops={shops}
-            marketplaceProducts={marketplaceProducts}
-            categories={categories}
-            onRequestConfirm={(req) => setConfirmState(req)}
-          />
+          <>
+            {previewHomepageConfig && isPrimaryAdminUser(currentUser) && (
+              <div className="space-y-5">
+                <div className="sticky top-16 z-20 flex flex-col gap-3 rounded-2xl border-2 border-amber-400 bg-amber-50 p-3.5 shadow-md sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs font-bold text-amber-950">
+                    {tr.homepagePreviewNotice}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={previewActionBusy}
+                      onClick={() => setPreviewHomepageConfig(null)}
+                      className="min-h-[36px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-800 hover:bg-stone-50"
+                    >
+                      {tr.homepageExitPreviewBtn}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={previewActionBusy}
+                      onClick={() =>
+                        setConfirmState({
+                          message:
+                            'Revert draft homepage changes back to the published homepage?',
+                          danger: true,
+                          onConfirm: async () => {
+                            if (!currentUser) return;
+                            setPreviewActionBusy(true);
+                            try {
+                              await revertHomepageDraftInFirestore(
+                                publishedHomepageConfig,
+                                currentUser
+                              );
+                              setPreviewHomepageConfig(null);
+                            } catch (err) {
+                              setStorageError(
+                                formatFirebaseErrorMessage(err, lang, 'write')
+                              );
+                            } finally {
+                              setPreviewActionBusy(false);
+                            }
+                          },
+                        })
+                      }
+                      className="min-h-[36px] rounded-xl border border-red-200 bg-red-50 px-3 text-xs font-bold text-red-700 hover:bg-red-100"
+                    >
+                      {tr.homepageRevertBtn}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={previewActionBusy}
+                      onClick={async () => {
+                        if (!currentUser || !previewHomepageConfig) return;
+                        setPreviewActionBusy(true);
+                        try {
+                          await publishHomepageConfigInFirestore(
+                            previewHomepageConfig,
+                            currentUser
+                          );
+                          setPreviewHomepageConfig(null);
+                        } catch (err) {
+                          setStorageError(
+                            formatFirebaseErrorMessage(err, lang, 'write')
+                          );
+                        } finally {
+                          setPreviewActionBusy(false);
+                        }
+                      }}
+                      className="min-h-[36px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] disabled:opacity-55"
+                    >
+                      {tr.homepagePublishBtn}
+                    </button>
+                  </div>
+                </div>
+
+                <HomeScreen
+                  lang={lang}
+                  shops={shops}
+                  marketplaceProducts={marketplaceProducts}
+                  customCategories={categories}
+                  homepageConfig={previewHomepageConfig}
+                  activeShopId={activeShopId}
+                  cart={cart}
+                  selectedCategory={selectedCategory}
+                  villageLocation={villageLocation}
+                  radiusMeters={radiusMeters}
+                  orderMode={orderMode}
+                  onChangeVillageLocation={handleChangeVillageLocation}
+                  onChangeRadiusMeters={handleChangeRadiusMeters}
+                  onChangeOrderMode={handleChangeOrderMode}
+                  onSelectCategory={setSelectedCategory}
+                  onOpenCategoriesPage={() => {
+                    setPreviewHomepageConfig(null);
+                    setScreen('categories');
+                    window.scrollTo(0, 0);
+                  }}
+                  onOpenOrders={() => {
+                    setPreviewHomepageConfig(null);
+                    setScreen('orders');
+                    window.scrollTo(0, 0);
+                  }}
+                  onOpenShop={(shopId) => {
+                    setPreviewHomepageConfig(null);
+                    handleOpenShop(shopId);
+                  }}
+                  onOpenShopkeeper={(openOnboarding) => {
+                    setPreviewHomepageConfig(null);
+                    handleOpenShopkeeper(openOnboarding);
+                  }}
+                  onInspectProduct={(item, shop) => {
+                    const parent =
+                      shop ||
+                      (item.shopId
+                        ? shops.find((s) => s.id === item.shopId)
+                        : undefined);
+                    setInspectedProduct({ item, shop: parent });
+                  }}
+                  onUpdateQty={handleUpdateProductQty}
+                  onBuyNow={handleBuyNow}
+                />
+              </div>
+            )}
+
+            <div
+              className={
+                previewHomepageConfig && isPrimaryAdminUser(currentUser)
+                  ? 'hidden'
+                  : ''
+              }
+            >
+              <AdminDashboardScreen
+                lang={lang}
+                currentUser={currentUser}
+                shops={shops}
+                marketplaceProducts={marketplaceProducts}
+                categories={categories}
+                publishedHomepageConfig={publishedHomepageConfig}
+                onOpenHomepagePreview={(draftCfg) => {
+                  setPreviewHomepageConfig(draftCfg);
+                  window.scrollTo(0, 0);
+                }}
+                onRequestConfirm={(req) => setConfirmState(req)}
+              />
+            </div>
+          </>
         )}
       </main>
 

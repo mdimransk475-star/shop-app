@@ -9,7 +9,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ORDER_STATUS_FLOW } from '../config/appConfig';
-import { APP_ADMIN_EMAIL, formatFirebaseErrorMessage } from '../firebase';
+import {
+  APP_ADMIN_EMAIL,
+  formatFirebaseErrorMessage,
+  isPrimaryAdminUser,
+} from '../firebase';
 import {
   getTranslator,
   translateCategory,
@@ -30,6 +34,7 @@ import {
 } from '../services/firestoreService';
 import {
   AppUserProfile,
+  HomepageConfig,
   Language,
   MarketplaceCategory,
   OrderRecord,
@@ -39,6 +44,7 @@ import {
   UserRole,
 } from '../types/parchi';
 import { formatOrderDate } from '../utils/helpers';
+import { HomepageManagerPanel } from './HomepageManagerPanel';
 
 interface AdminDashboardScreenProps {
   lang: Language;
@@ -46,6 +52,8 @@ interface AdminDashboardScreenProps {
   shops: Shop[];
   marketplaceProducts: ProductItem[];
   categories: MarketplaceCategory[];
+  publishedHomepageConfig: HomepageConfig;
+  onOpenHomepagePreview: (draft: HomepageConfig) => void;
   onRequestConfirm: (opts: {
     message: string;
     danger?: boolean;
@@ -53,7 +61,7 @@ interface AdminDashboardScreenProps {
   }) => void;
 }
 
-type AdminTab = 'shops' | 'products' | 'orders' | 'users';
+type AdminTab = 'shops' | 'products' | 'orders' | 'users' | 'homepage';
 
 export function AdminDashboardScreen({
   lang,
@@ -61,9 +69,12 @@ export function AdminDashboardScreen({
   shops,
   marketplaceProducts,
   categories,
+  publishedHomepageConfig,
+  onOpenHomepagePreview,
   onRequestConfirm,
 }: AdminDashboardScreenProps) {
   const tr = getTranslator(lang);
+  const isPrimaryOwner = isPrimaryAdminUser(currentUser);
   const [tab, setTab] = useState<AdminTab>('shops');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [users, setUsers] = useState<AppUserProfile[]>([]);
@@ -250,6 +261,9 @@ export function AdminDashboardScreen({
             ['products', tr.adminTabProducts],
             ['orders', tr.adminTabOrders],
             ['users', tr.adminTabUsers],
+            ...(isPrimaryOwner
+              ? ([['homepage', tr.adminTabHomepage]] as [AdminTab, string][])
+              : []),
           ] as [AdminTab, string][]
         ).map(([key, label]) => (
           <button
@@ -744,6 +758,20 @@ export function AdminDashboardScreen({
             );
           })}
         </div>
+      )}
+
+      {/* TAB 5: PRIMARY SUPER ADMIN HOMEPAGE CONTROL */}
+      {tab === 'homepage' && isPrimaryOwner && (
+        <HomepageManagerPanel
+          lang={lang}
+          currentUser={currentUser}
+          publishedConfig={publishedHomepageConfig}
+          shops={shops}
+          marketplaceProducts={marketplaceProducts}
+          categories={categories}
+          onOpenLivePreview={onOpenHomepagePreview}
+          onRequestConfirm={onRequestConfirm}
+        />
       )}
     </div>
   );

@@ -27,6 +27,7 @@ import {
 } from '../firebase';
 import {
   AppUserProfile,
+  HomepageConfig,
   MarketplaceCategory,
   OrderRecord,
   OrderStatus,
@@ -37,6 +38,7 @@ import {
   UserRole,
 } from '../types/parchi';
 import { getProductImages, syncProductImageFields } from '../utils/helpers';
+import { normalizeHomepageConfig } from '../utils/homepageConfig';
 
 const MAX_IMAGE_LEN = 200000;
 const VALID_CATEGORIES: ShopCategory[] = [
@@ -920,3 +922,293 @@ export async function deleteCategoryInFirestore(catId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+function sanitizeHomepagePayload(
+  raw: HomepageConfig,
+  docId: 'homepage_published' | 'homepage_draft',
+  user: User,
+  publishedAtIso?: string
+) {
+  const normalized = normalizeHomepageConfig(raw, docId);
+  const safeUrl = (v: string | undefined) =>
+    String(v || '').trim().slice(0, MAX_IMAGE_LEN);
+  const safeStr = (v: string | undefined, max = 240) =>
+    String(v || '').trim().slice(0, max);
+
+  const sections = normalized.sections.slice(0, 40).map((s, idx) => ({
+    id: sanitizeId(s.id, `sec-${idx + 1}`),
+    type: s.type,
+    builtinKey: s.builtinKey || '',
+    label: safeStr(s.label, 100) || `Section ${idx + 1}`,
+    enabled: s.enabled !== false,
+    visible: s.visible !== false,
+    order: idx + 1,
+    title: safeStr(s.title, 140),
+    titleBn: safeStr(s.titleBn, 140),
+    subtitle: safeStr(s.subtitle, 240),
+    subtitleBn: safeStr(s.subtitleBn, 240),
+    badgeText: safeStr(s.badgeText, 60),
+    badgeTextBn: safeStr(s.badgeTextBn, 60),
+    imageUrl: safeUrl(s.imageUrl),
+    imageStoragePath: safeStr(s.imageStoragePath, 300),
+    ctaLabel: safeStr(s.ctaLabel, 60),
+    ctaLabelBn: safeStr(s.ctaLabelBn, 60),
+    ctaTarget: s.ctaTarget || 'shops',
+    ctaShopId: safeStr(s.ctaShopId, 128),
+    maxItems:
+      typeof s.maxItems === 'number' && s.maxItems > 0
+        ? Math.min(40, Math.round(s.maxItems))
+        : 0,
+    selectedShopIds: (s.selectedShopIds || []).slice(0, 50).map((id) => sanitizeId(id, 'shop')),
+    selectedProductKeys: (s.selectedProductKeys || []).slice(0, 50).map((k) => safeStr(k, 256)),
+    customBlocks: (s.customBlocks || []).slice(0, 12).map((b, bIdx) => ({
+      id: sanitizeId(b.id, `blk-${bIdx + 1}`),
+      title: safeStr(b.title, 120),
+      titleBn: safeStr(b.titleBn, 120),
+      description: safeStr(b.description, 240),
+      descriptionBn: safeStr(b.descriptionBn, 240),
+      badge: safeStr(b.badge, 40),
+      badgeBn: safeStr(b.badgeBn, 40),
+    })),
+    featureFlags: s.featureFlags || {},
+  }));
+
+  const banners = normalized.banners.slice(0, 20).map((b, idx) => ({
+    id: sanitizeId(b.id, `banner-${idx + 1}`),
+    title: safeStr(b.title, 140),
+    titleBn: safeStr(b.titleBn, 140),
+    subtitle: safeStr(b.subtitle, 240),
+    subtitleBn: safeStr(b.subtitleBn, 240),
+    badge: safeStr(b.badge, 60),
+    badgeBn: safeStr(b.badgeBn, 60),
+    imageUrl: safeUrl(b.imageUrl),
+    imageStoragePath: safeStr(b.imageStoragePath, 300),
+    ctaLabel: safeStr(b.ctaLabel, 60),
+    ctaLabelBn: safeStr(b.ctaLabelBn, 60),
+    ctaTarget: b.ctaTarget || 'shops',
+    ctaShopId: safeStr(b.ctaShopId, 128),
+    enabled: b.enabled !== false,
+    order: idx + 1,
+    startsAt: safeStr(b.startsAt, 64),
+    endsAt: safeStr(b.endsAt, 64),
+  }));
+
+  const announcements = normalized.announcements.slice(0, 30).map((a, idx) => ({
+    id: sanitizeId(a.id, `ann-${idx + 1}`),
+    title: safeStr(a.title, 120),
+    titleBn: safeStr(a.titleBn, 120),
+    message: safeStr(a.message, 320),
+    messageBn: safeStr(a.messageBn, 320),
+    badge: safeStr(a.badge, 48),
+    badgeBn: safeStr(a.badgeBn, 48),
+    tone: a.tone === 'amber' || a.tone === 'emerald' ? a.tone : 'green',
+    enabled: a.enabled !== false,
+    startsAt: safeStr(a.startsAt, 64),
+    endsAt: safeStr(a.endsAt, 64),
+    ctaLabel: safeStr(a.ctaLabel, 60),
+    ctaLabelBn: safeStr(a.ctaLabelBn, 60),
+    ctaTarget: a.ctaTarget || 'shops',
+    ctaShopId: safeStr(a.ctaShopId, 128),
+  }));
+
+  const popularCategories = normalized.popularCategories.slice(0, 40).map((c, idx) => ({
+    id: sanitizeId(c.id, `cat-${idx + 1}`),
+    categoryKey: safeStr(c.categoryKey, 60) || 'All',
+    label: safeStr(c.label, 60),
+    labelBn: safeStr(c.labelBn, 60),
+    imageUrl: safeUrl(c.imageUrl),
+    enabled: c.enabled !== false,
+    popular: c.popular !== false,
+    order: idx + 1,
+  }));
+
+  const cleanCustomFeatures: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(normalized.features.customFeatures || {}).slice(0, 30)) {
+    const key = sanitizeId(k, 'feat');
+    cleanCustomFeatures[key] = Boolean(v);
+  }
+
+  return {
+    id: docId,
+    version: Math.max(1, Math.min(1000, Math.round(normalized.version || 1))),
+    hero: {
+      kicker: safeStr(normalized.hero.kicker, 120),
+      kickerBn: safeStr(normalized.hero.kickerBn, 120),
+      title: safeStr(normalized.hero.title, 200),
+      titleBn: safeStr(normalized.hero.titleBn, 200),
+      subtitle: safeStr(normalized.hero.subtitle, 320),
+      subtitleBn: safeStr(normalized.hero.subtitleBn, 320),
+      imageUrl: safeUrl(normalized.hero.imageUrl),
+      imageStoragePath: safeStr(normalized.hero.imageStoragePath, 300),
+      primaryCtaLabel: safeStr(normalized.hero.primaryCtaLabel, 60),
+      primaryCtaLabelBn: safeStr(normalized.hero.primaryCtaLabelBn, 60),
+      secondaryCtaLabel: safeStr(normalized.hero.secondaryCtaLabel, 60),
+      secondaryCtaLabelBn: safeStr(normalized.hero.secondaryCtaLabelBn, 60),
+      showShopkeeperCta: normalized.hero.showShopkeeperCta !== false,
+    },
+    features: {
+      showLocationSelector: normalized.features.showLocationSelector !== false,
+      showRadiusSelector: normalized.features.showRadiusSelector !== false,
+      showGlobalSearch: normalized.features.showGlobalSearch !== false,
+      showAnnouncements: normalized.features.showAnnouncements !== false,
+      showHeroBanner: normalized.features.showHeroBanner !== false,
+      showHeroShopkeeperCta: normalized.features.showHeroShopkeeperCta !== false,
+      showPromoBanners: normalized.features.showPromoBanners !== false,
+      showOrderModeSelector: normalized.features.showOrderModeSelector !== false,
+      showCategoryStrip: normalized.features.showCategoryStrip !== false,
+      showFeaturedShops: normalized.features.showFeaturedShops !== false,
+      showNearbyShops: normalized.features.showNearbyShops !== false,
+      showRecommendedProducts: normalized.features.showRecommendedProducts !== false,
+      showSpecialOffers: normalized.features.showSpecialOffers !== false,
+      customFeatures: cleanCustomFeatures,
+    },
+    sections,
+    banners,
+    announcements,
+    popularCategories,
+    featuredShopIds: normalized.featuredShopIds.slice(0, 100).map((id) => safeStr(id, 128)),
+    shopVisibilityMode: normalized.shopVisibilityMode,
+    visibleShopIds: normalized.visibleShopIds.slice(0, 100).map((id) => safeStr(id, 128)),
+    hiddenShopIds: normalized.hiddenShopIds.slice(0, 100).map((id) => safeStr(id, 128)),
+    pinnedShopIds: normalized.pinnedShopIds.slice(0, 100).map((id) => safeStr(id, 128)),
+    featuredProductKeys: normalized.featuredProductKeys.slice(0, 100).map((k) => safeStr(k, 256)),
+    offerProductKeys: normalized.offerProductKeys.slice(0, 100).map((k) => safeStr(k, 256)),
+    offerBannerText: safeStr(normalized.offerBannerText, 240),
+    offerBannerTextBn: safeStr(normalized.offerBannerTextBn, 240),
+    publishedAt: safeStr(publishedAtIso ?? normalized.publishedAt, 64),
+    updatedByUid: user.uid,
+    updatedByEmail: String(user.email || '').slice(0, 160),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+export function subscribePublishedHomepageConfig(
+  onData: (config: HomepageConfig) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'site_config/homepage_published';
+  return onSnapshot(
+    doc(db, 'site_config', 'homepage_published'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(normalizeHomepageConfig(null, 'homepage_published'));
+        return;
+      }
+      const data = snap.data() as Partial<HomepageConfig> & { updatedAt?: unknown };
+      onData(
+        normalizeHomepageConfig(
+          {
+            ...data,
+            updatedAt: timestampToIso(data.updatedAt),
+          },
+          'homepage_published'
+        )
+      );
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribeDraftHomepageConfig(
+  onData: (config: HomepageConfig | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'site_config/homepage_draft';
+  return onSnapshot(
+    doc(db, 'site_config', 'homepage_draft'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as Partial<HomepageConfig> & { updatedAt?: unknown };
+      onData(
+        normalizeHomepageConfig(
+          {
+            ...data,
+            updatedAt: timestampToIso(data.updatedAt),
+          },
+          'homepage_draft'
+        )
+      );
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function saveHomepageDraftInFirestore(
+  config: HomepageConfig,
+  user: User
+): Promise<void> {
+  const path = 'site_config/homepage_draft';
+  try {
+    const payload = sanitizeHomepagePayload(config, 'homepage_draft', user);
+    await setDoc(doc(db, 'site_config', 'homepage_draft'), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function publishHomepageConfigInFirestore(
+  config: HomepageConfig,
+  user: User
+): Promise<string> {
+  const path = 'site_config/homepage_published';
+  try {
+    const nowIso = new Date().toISOString().slice(0, 64);
+    const nextVersion = Math.max(1, (config.version || 1) + 1);
+    const versionedConfig: HomepageConfig = {
+      ...config,
+      version: nextVersion,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'site_config', 'homepage_published'),
+      sanitizeHomepagePayload(versionedConfig, 'homepage_published', user, nowIso)
+    );
+    batch.set(
+      doc(db, 'site_config', 'homepage_draft'),
+      sanitizeHomepagePayload(versionedConfig, 'homepage_draft', user, nowIso)
+    );
+    await batch.commit();
+    return nowIso;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function revertHomepageDraftInFirestore(
+  publishedConfig: HomepageConfig,
+  user: User
+): Promise<void> {
+  const path = 'site_config/homepage_draft';
+  try {
+    const payload = sanitizeHomepagePayload(
+      publishedConfig,
+      'homepage_draft',
+      user,
+      publishedConfig.publishedAt
+    );
+    await setDoc(doc(db, 'site_config', 'homepage_draft'), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+

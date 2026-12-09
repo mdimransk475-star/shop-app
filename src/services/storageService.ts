@@ -4,7 +4,7 @@ import {
   ref,
   uploadBytesResumable,
 } from 'firebase/storage';
-import { auth, storage } from '../firebase';
+import { APP_ADMIN_EMAIL, auth, storage } from '../firebase';
 import { Language, ProductImage } from '../types/parchi';
 
 const ALLOWED_IMAGE_TYPES = new Set([
@@ -337,3 +337,103 @@ export async function deleteShopPhotoFromStorage(
     console.warn('Could not delete old shop photo from Storage:', err);
   }
 }
+
+export interface UploadHomepageImageParams {
+  file: File;
+  assetKey: string;
+  lang: Language;
+  onProgress?: (percent: number) => void;
+}
+
+export async function uploadHomepageImageToStorage({
+  file,
+  assetKey,
+  lang,
+  onProgress,
+}: UploadHomepageImageParams): Promise<{ url: string; storagePath: string }> {
+  const validationErr = validateProductImageFile(file, lang);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+
+  const user = auth.currentUser;
+  if (!user) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'ব্যানার আপলোড করতে Google দিয়ে সাইন ইন করুন।'
+          : 'Please sign in with Google to upload homepage banners.'
+      ),
+      { code: 'storage/unauthenticated' }
+    );
+  }
+  if (!user.emailVerified || user.email !== APP_ADMIN_EMAIL) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'কেবলমাত্র Primary Super Admin হোমপেজ ব্যানার আপলোড করতে পারবেন।'
+          : 'Only the Primary Super Admin can upload homepage banners.'
+      ),
+      { code: 'storage/unauthorized' }
+    );
+  }
+
+  await user.getIdToken();
+
+  const { blob, contentType } = await optimizeProductImageToBlob(
+    file,
+    1400,
+    0.85
+  );
+
+  const storagePath = `homepage/${safeSegment(
+    assetKey,
+    'banner'
+  )}_${Date.now().toString(36)}.jpg`;
+  const storageRef = ref(storage, storagePath);
+
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, blob, {
+      contentType,
+      cacheControl: 'public,max-age=31536000',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          const pct = Math.round(
+            (snapshot.bytesTransferred / snapshot.totalBytes) * 100
+          );
+          onProgress(pct);
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve({ url, storagePath });
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function deleteHomepageImageFromStorage(
+  storagePath?: string
+): Promise<void> {
+  if (!storagePath || !storagePath.startsWith('homepage/')) return;
+  try {
+    await deleteObject(ref(storage, storagePath));
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code: unknown }).code)
+        : '';
+    if (code === 'storage/object-not-found') return;
+    console.warn('Could not delete old homepage banner from Storage:', err);
+  }
+}
+

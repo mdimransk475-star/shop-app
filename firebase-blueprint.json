@@ -499,6 +499,127 @@
         }
       },
       "required": ["uid", "email", "grantedAt"]
+    },
+    "HomepageConfig": {
+      "title": "HomepageConfig",
+      "description": "Primary Super Admin controlled homepage layout, sections, banners, announcements, curations, and feature flags.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document key identifying live published or owner draft config.",
+          "enum": ["homepage_published", "homepage_draft"]
+        },
+        "version": {
+          "type": "integer",
+          "description": "Schema version for forward compatibility."
+        },
+        "hero": {
+          "type": "object",
+          "description": "Main hero promotional banner copy, image, and CTA settings."
+        },
+        "features": {
+          "type": "object",
+          "description": "Global feature toggles controlling individual homepage capabilities."
+        },
+        "sections": {
+          "type": "array",
+          "description": "Ordered list of built-in and future custom homepage sections."
+        },
+        "banners": {
+          "type": "array",
+          "description": "Additional scheduled promotional banners with image URLs."
+        },
+        "announcements": {
+          "type": "array",
+          "description": "Scheduled homepage promotional announcements."
+        },
+        "popularCategories": {
+          "type": "array",
+          "description": "Configured category display order, labels, and visibility."
+        },
+        "featuredShopIds": {
+          "type": "array",
+          "description": "Owner-curated list of featured shop IDs in display priority order."
+        },
+        "shopVisibilityMode": {
+          "type": "string",
+          "description": "Whether homepage shows all approved shops or only owner-curated shops.",
+          "enum": ["all", "curated"]
+        },
+        "visibleShopIds": {
+          "type": "array",
+          "description": "Shop IDs explicitly allowed on homepage in curated mode."
+        },
+        "hiddenShopIds": {
+          "type": "array",
+          "description": "Shop IDs hidden from the homepage."
+        },
+        "pinnedShopIds": {
+          "type": "array",
+          "description": "Shop IDs prioritized at the top of Nearby Shops."
+        },
+        "featuredProductKeys": {
+          "type": "array",
+          "description": "Curated shopId::productId keys for Featured/Recommended products."
+        },
+        "offerProductKeys": {
+          "type": "array",
+          "description": "Curated shopId::productId keys for Special Offers."
+        },
+        "offerBannerText": {
+          "type": "string",
+          "description": "Optional promotional offer strip copy (EN).",
+          "maxLength": 240
+        },
+        "offerBannerTextBn": {
+          "type": "string",
+          "description": "Optional promotional offer strip copy (BN).",
+          "maxLength": 240
+        },
+        "publishedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when this homepage config was last published."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Primary Super Admin.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "description": "Verified email of the Primary Super Admin.",
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "hero",
+        "features",
+        "sections",
+        "banners",
+        "announcements",
+        "popularCategories",
+        "featuredShopIds",
+        "shopVisibilityMode",
+        "visibleShopIds",
+        "hiddenShopIds",
+        "pinnedShopIds",
+        "featuredProductKeys",
+        "offerProductKeys",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -529,6 +650,10 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Trusted admin allowlist documents."
+    },
+    "/site_config/{configId}": {
+      "schema": { "$ref": "#/entities/HomepageConfig" },
+      "description": "Primary Super Admin controlled homepage draft and published configuration."
     }
   }
 }

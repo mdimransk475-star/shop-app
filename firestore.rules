@@ -38,6 +38,10 @@ service cloud.firestore {
       );
     }
 
+    function isPrimarySuperAdmin() {
+      return isVerified() && request.auth.token.email == 'mdimransk475@gmail.com';
+    }
+
     function isValidCategory(cat) {
       return cat in ['Kirana', 'Vegetables', 'Dairy', 'Medicine'];
     }
@@ -312,6 +316,103 @@ service cloud.firestore {
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
         data.grantedAt is timestamp;
+    }
+
+    function isValidHomepageConfig(data) {
+      return data.keys().hasAll([
+          'id',
+          'version',
+          'hero',
+          'features',
+          'sections',
+          'banners',
+          'announcements',
+          'popularCategories',
+          'featuredShopIds',
+          'shopVisibilityMode',
+          'visibleShopIds',
+          'hiddenShopIds',
+          'pinnedShopIds',
+          'featuredProductKeys',
+          'offerProductKeys',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'version',
+          'hero',
+          'features',
+          'sections',
+          'banners',
+          'announcements',
+          'popularCategories',
+          'featuredShopIds',
+          'shopVisibilityMode',
+          'visibleShopIds',
+          'hiddenShopIds',
+          'pinnedShopIds',
+          'featuredProductKeys',
+          'offerProductKeys',
+          'offerBannerText',
+          'offerBannerTextBn',
+          'publishedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id in ['homepage_published', 'homepage_draft'] &&
+        data.version is int && data.version >= 1 && data.version <= 1000 &&
+        data.hero is map &&
+        data.features is map &&
+        data.sections is list && data.sections.size() <= 40 &&
+        (data.sections.size() == 0 || (
+          data.sections[0] is map &&
+          data.sections[0].id is string &&
+          data.sections[0].id.size() >= 1 &&
+          data.sections[0].id.size() <= 128
+        )) &&
+        data.banners is list && data.banners.size() <= 20 &&
+        (data.banners.size() == 0 || (
+          data.banners[0] is map &&
+          data.banners[0].id is string &&
+          data.banners[0].id.size() >= 1 &&
+          data.banners[0].id.size() <= 128
+        )) &&
+        data.announcements is list && data.announcements.size() <= 30 &&
+        (data.announcements.size() == 0 || (
+          data.announcements[0] is map &&
+          data.announcements[0].id is string &&
+          data.announcements[0].id.size() >= 1 &&
+          data.announcements[0].id.size() <= 128
+        )) &&
+        data.popularCategories is list && data.popularCategories.size() <= 40 &&
+        (data.popularCategories.size() == 0 || (
+          data.popularCategories[0] is map &&
+          data.popularCategories[0].categoryKey is string &&
+          data.popularCategories[0].categoryKey.size() >= 1 &&
+          data.popularCategories[0].categoryKey.size() <= 60
+        )) &&
+        data.featuredShopIds is list && data.featuredShopIds.size() <= 100 &&
+        (data.featuredShopIds.size() == 0 || (data.featuredShopIds[0] is string && data.featuredShopIds[0].size() <= 128)) &&
+        data.shopVisibilityMode is string && data.shopVisibilityMode in ['all', 'curated'] &&
+        data.visibleShopIds is list && data.visibleShopIds.size() <= 100 &&
+        (data.visibleShopIds.size() == 0 || (data.visibleShopIds[0] is string && data.visibleShopIds[0].size() <= 128)) &&
+        data.hiddenShopIds is list && data.hiddenShopIds.size() <= 100 &&
+        (data.hiddenShopIds.size() == 0 || (data.hiddenShopIds[0] is string && data.hiddenShopIds[0].size() <= 128)) &&
+        data.pinnedShopIds is list && data.pinnedShopIds.size() <= 100 &&
+        (data.pinnedShopIds.size() == 0 || (data.pinnedShopIds[0] is string && data.pinnedShopIds[0].size() <= 128)) &&
+        data.featuredProductKeys is list && data.featuredProductKeys.size() <= 100 &&
+        (data.featuredProductKeys.size() == 0 || (data.featuredProductKeys[0] is string && data.featuredProductKeys[0].size() <= 256)) &&
+        data.offerProductKeys is list && data.offerProductKeys.size() <= 100 &&
+        (data.offerProductKeys.size() == 0 || (data.offerProductKeys[0] is string && data.offerProductKeys[0].size() <= 256)) &&
+        (!('offerBannerText' in data) || (data.offerBannerText is string && data.offerBannerText.size() <= 240)) &&
+        (!('offerBannerTextBn' in data) || (data.offerBannerTextBn is string && data.offerBannerTextBn.size() <= 240)) &&
+        (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64)) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 160 &&
+        data.updatedAt is timestamp;
     }
 
     function isShopOwner(shopId) {
@@ -619,6 +720,57 @@ service cloud.firestore {
       allow delete: if isVerified() &&
         isValidId(orderId) &&
         (existing().shopOwnerUid == request.auth.uid || isAdmin());
+    }
+
+    // Primary Super Admin homepage layout, banners, announcements & curation config
+    match /site_config/{configId} {
+      allow get: if isValidId(configId) && (
+        configId == 'homepage_published' ||
+        (configId == 'homepage_draft' && isPrimarySuperAdmin())
+      );
+      allow list: if isPrimarySuperAdmin();
+
+      allow create: if isPrimarySuperAdmin() &&
+        isValidId(configId) &&
+        configId in ['homepage_published', 'homepage_draft'] &&
+        isValidHomepageConfig(incoming()) &&
+        incoming().id == configId &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isPrimarySuperAdmin() &&
+        isValidId(configId) &&
+        configId in ['homepage_published', 'homepage_draft'] &&
+        isValidHomepageConfig(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'version',
+          'hero',
+          'features',
+          'sections',
+          'banners',
+          'announcements',
+          'popularCategories',
+          'featuredShopIds',
+          'shopVisibilityMode',
+          'visibleShopIds',
+          'hiddenShopIds',
+          'pinnedShopIds',
+          'featuredProductKeys',
+          'offerProductKeys',
+          'offerBannerText',
+          'offerBannerTextBn',
+          'publishedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ]);
+
+      allow delete: if isPrimarySuperAdmin() &&
+        isValidId(configId) &&
+        configId in ['homepage_published', 'homepage_draft'];
     }
   }
 }

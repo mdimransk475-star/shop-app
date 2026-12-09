@@ -37,5 +37,21 @@ service firebase.storage {
         && request.auth.token.email_verified == true
         && (request.auth.uid == ownerUid || request.auth.token.email == 'mdimransk475@gmail.com');
     }
+
+    // Homepage promotional banner & section images controlled exclusively by Primary Super Admin
+    match /homepage/{fileName} {
+      allow read: if true;
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'mdimransk475@gmail.com'
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'mdimransk475@gmail.com';
+    }
   }
 }

@@ -155,3 +155,175 @@ export interface MarketplaceCategory {
   labelBn?: string;
   isDefault?: boolean;
 }
+
+export type BuiltinHomepageSectionKey =
+  | 'location_search'
+  | 'announcements'
+  | 'hero_banner'
+  | 'promo_banners'
+  | 'order_mode'
+  | 'categories'
+  | 'featured_shops'
+  | 'nearby_shops'
+  | 'recommended_products'
+  | 'special_offers';
+
+export type HomepageSectionType =
+  | 'builtin'
+  | 'promo_card'
+  | 'shop_spotlight'
+  | 'product_collection'
+  | 'announcement_block'
+  | 'feature_grid';
+
+export type HomepageCtaTarget =
+  | 'shops'
+  | 'categories'
+  | 'orders'
+  | 'shopkeeper'
+  | 'offers'
+  | 'custom_shop';
+
+export interface HomepageCustomBlockItem {
+  id: string;
+  title: string;
+  titleBn?: string;
+  description?: string;
+  descriptionBn?: string;
+  badge?: string;
+  badgeBn?: string;
+}
+
+export interface HomepageSectionConfig {
+  id: string;
+  type: HomepageSectionType;
+  builtinKey?: BuiltinHomepageSectionKey;
+  label: string;
+  enabled: boolean;
+  visible: boolean;
+  order: number;
+  title?: string;
+  titleBn?: string;
+  subtitle?: string;
+  subtitleBn?: string;
+  badgeText?: string;
+  badgeTextBn?: string;
+  imageUrl?: string;
+  imageStoragePath?: string;
+  ctaLabel?: string;
+  ctaLabelBn?: string;
+  ctaTarget?: HomepageCtaTarget;
+  ctaShopId?: string;
+  maxItems?: number;
+  selectedShopIds?: string[];
+  selectedProductKeys?: string[];
+  customBlocks?: HomepageCustomBlockItem[];
+  featureFlags?: Record<string, boolean>;
+}
+
+export interface HomepageBanner {
+  id: string;
+  title: string;
+  titleBn?: string;
+  subtitle?: string;
+  subtitleBn?: string;
+  badge?: string;
+  badgeBn?: string;
+  imageUrl: string;
+  imageStoragePath?: string;
+  ctaLabel?: string;
+  ctaLabelBn?: string;
+  ctaTarget?: HomepageCtaTarget;
+  ctaShopId?: string;
+  enabled: boolean;
+  order: number;
+  startsAt?: string;
+  endsAt?: string;
+}
+
+export interface HomepageAnnouncement {
+  id: string;
+  title: string;
+  titleBn?: string;
+  message: string;
+  messageBn?: string;
+  badge?: string;
+  badgeBn?: string;
+  tone: 'green' | 'amber' | 'emerald';
+  enabled: boolean;
+  startsAt?: string;
+  endsAt?: string;
+  ctaLabel?: string;
+  ctaLabelBn?: string;
+  ctaTarget?: HomepageCtaTarget;
+  ctaShopId?: string;
+}
+
+export interface HomepageCategorySetting {
+  id: string;
+  categoryKey: string;
+  label?: string;
+  labelBn?: string;
+  imageUrl?: string;
+  enabled: boolean;
+  popular: boolean;
+  order: number;
+}
+
+export interface HomepageHeroConfig {
+  kicker?: string;
+  kickerBn?: string;
+  title?: string;
+  titleBn?: string;
+  subtitle?: string;
+  subtitleBn?: string;
+  imageUrl?: string;
+  imageStoragePath?: string;
+  primaryCtaLabel?: string;
+  primaryCtaLabelBn?: string;
+  secondaryCtaLabel?: string;
+  secondaryCtaLabelBn?: string;
+  showShopkeeperCta: boolean;
+}
+
+export interface HomepageFeatureFlags {
+  showLocationSelector: boolean;
+  showRadiusSelector: boolean;
+  showGlobalSearch: boolean;
+  showAnnouncements: boolean;
+  showHeroBanner: boolean;
+  showHeroShopkeeperCta: boolean;
+  showPromoBanners: boolean;
+  showOrderModeSelector: boolean;
+  showCategoryStrip: boolean;
+  showFeaturedShops: boolean;
+  showNearbyShops: boolean;
+  showRecommendedProducts: boolean;
+  showSpecialOffers: boolean;
+  customFeatures: Record<string, boolean>;
+}
+
+export interface HomepageConfig {
+  id: 'homepage_published' | 'homepage_draft';
+  version: number;
+  hero: HomepageHeroConfig;
+  features: HomepageFeatureFlags;
+  sections: HomepageSectionConfig[];
+  banners: HomepageBanner[];
+  announcements: HomepageAnnouncement[];
+  popularCategories: HomepageCategorySetting[];
+  featuredShopIds: string[];
+  shopVisibilityMode: 'all' | 'curated';
+  visibleShopIds: string[];
+  hiddenShopIds: string[];
+  pinnedShopIds: string[];
+  featuredProductKeys: string[];
+  offerProductKeys: string[];
+  offerBannerText?: string;
+  offerBannerTextBn?: string;
+  updatedAt?: string;
+  publishedAt?: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
+}
+
