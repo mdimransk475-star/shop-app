@@ -60,6 +60,39 @@
           "type": "integer",
           "description": "Cached count of products in the shop's products subcollection."
         },
+        "isOpen": {
+          "type": "boolean",
+          "description": "Whether the shop is currently open for orders."
+        },
+        "isFeatured": {
+          "type": "boolean",
+          "description": "Admin-managed featured storefront badge."
+        },
+        "approvalStatus": {
+          "type": "string",
+          "description": "Admin moderation status of the shop.",
+          "enum": ["approved", "pending", "rejected"]
+        },
+        "description": {
+          "type": "string",
+          "description": "Short shop introduction.",
+          "maxLength": 400
+        },
+        "bannerUrl": {
+          "type": "string",
+          "description": "Optional shop banner/cover image URL kept synced with photoUrl.",
+          "maxLength": 200000
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Shop storefront photo URL uploaded to Firebase Storage.",
+          "maxLength": 200000
+        },
+        "photoStoragePath": {
+          "type": "string",
+          "description": "Firebase Storage object path for the shop photo.",
+          "maxLength": 300
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -112,7 +145,7 @@
     },
     "Product": {
       "title": "Product",
-      "description": "A catalog product belonging to a shop.",
+      "description": "A catalog product belonging to a shop with backward-compatible single and multi-image fields.",
       "type": "object",
       "properties": {
         "id": {
@@ -150,12 +183,53 @@
         },
         "price": {
           "type": "number",
-          "description": "Unit price in INR."
+          "description": "Selling price in INR."
+        },
+        "mrp": {
+          "type": "number",
+          "description": "Optional Maximum Retail Price in INR for discount calculation."
+        },
+        "brand": {
+          "type": "string",
+          "description": "Optional product brand.",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional product description.",
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "description": "Optional product category.",
+          "maxLength": 60
         },
         "imageUrl": {
           "type": "string",
-          "description": "Optional compressed JPEG data URL or image URL.",
+          "description": "Backward-compatible primary image URL or compressed data URL.",
           "maxLength": 200000
+        },
+        "primaryImageUrl": {
+          "type": "string",
+          "description": "Primary product image URL.",
+          "maxLength": 200000
+        },
+        "images": {
+          "type": "array",
+          "description": "Bounded array (max 8) of product image metadata objects."
+        },
+        "isPopular": {
+          "type": "boolean",
+          "description": "Whether product is highlighted in popular section."
+        },
+        "isSpecialOffer": {
+          "type": "boolean",
+          "description": "Whether product has a special offer."
+        },
+        "offerLabel": {
+          "type": "string",
+          "description": "Optional short offer label.",
+          "maxLength": 40
         },
         "inStock": {
           "type": "boolean",
@@ -186,7 +260,7 @@
     },
     "Order": {
       "title": "Order",
-      "description": "A customer Village Parchi COD order record with PII isolated to customer and shop owner.",
+      "description": "A customer Village Parchi COD order record with status tracking and PII isolated to customer, shop owner, and admin.",
       "type": "object",
       "properties": {
         "orderId": {
@@ -282,10 +356,25 @@
           "minLength": 1,
           "maxLength": 5000
         },
+        "status": {
+          "type": "string",
+          "description": "Live order fulfillment status.",
+          "enum": ["placed", "confirmed", "preparing", "out_for_delivery", "delivered", "cancelled"]
+        },
+        "statusUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of last status update."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp when order was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was last updated."
         }
       },
       "required": [
@@ -305,6 +394,111 @@
         "fullSlip",
         "createdAt"
       ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account record managed for role visibility without exposing PII publicly.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified user email.",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar URL.",
+          "maxLength": 1000
+        },
+        "role": {
+          "type": "string",
+          "description": "Role label for the account.",
+          "enum": ["customer", "shopkeeper", "admin"]
+        },
+        "isBlocked": {
+          "type": "boolean",
+          "description": "Admin-managed suspension status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "isBlocked", "createdAt", "updatedAt"]
+    },
+    "ProductCategory": {
+      "title": "ProductCategory",
+      "description": "Marketplace category metadata managed by admins.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Category slug ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "English category name.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "labelBn": {
+          "type": "string",
+          "description": "Optional Bengali category label.",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when category was updated."
+        }
+      },
+      "required": ["id", "name", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted admin role marker document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Admin Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Admin email.",
+          "maxLength": 160
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
     }
   },
   "firestore": {
@@ -323,6 +517,18 @@
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },
       "description": "Customer orders visible only to the placing customer, the target shop owner, or an admin."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profiles isolated to self or admin."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/ProductCategory" },
+      "description": "Marketplace categories readable publicly and writable only by admins."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted admin allowlist documents."
     }
   }
 }

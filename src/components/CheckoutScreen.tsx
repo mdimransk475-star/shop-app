@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
-import { Check, Copy, Mail, MessageCircle } from 'lucide-react';
+import { Check, Copy, Mail, MessageCircle, Store, Truck } from 'lucide-react';
 import { EMAILJS_CONFIG, STORAGE_KEYS } from '../config/appConfig';
 import { formatFirebaseErrorMessage } from '../firebase';
 import { getTranslator } from '../i18n/translations';
@@ -8,6 +8,7 @@ import { saveOrderToFirestore } from '../services/firestoreService';
 import {
   CustomerDetails,
   Language,
+  OrderMode,
   OrderRecord,
   Shop,
 } from '../types/parchi';
@@ -16,6 +17,7 @@ import {
   copyTextToClipboard,
   getCartStats,
   isEmailJsConfigured,
+  isShopOpenForOrders,
   isValidIndian12DigitWhatsApp,
   loadOrders,
   normalizeIndianWhatsApp,
@@ -29,8 +31,11 @@ interface CheckoutScreenProps {
   shop: Shop;
   cart: Record<string, number>;
   customParchi: string;
+  orderMode: OrderMode;
+  onChangeOrderMode: (mode: OrderMode) => void;
   currentUser: User | null;
   onSignInGoogle: () => Promise<void>;
+  onOrderComplete?: () => void;
 }
 
 interface StatusState {
@@ -43,8 +48,11 @@ export function CheckoutScreen({
   shop,
   cart,
   customParchi,
+  orderMode,
+  onChangeOrderMode,
   currentUser,
   onSignInGoogle,
+  onOrderComplete,
 }: CheckoutScreenProps) {
   const tr = getTranslator(lang);
 
@@ -55,7 +63,10 @@ export function CheckoutScreen({
     () => localStorage.getItem(STORAGE_KEYS.CUST_PHONE) || ''
   );
   const [custLandmark, setCustLandmark] = useState(
-    () => localStorage.getItem(STORAGE_KEYS.CUST_LANDMARK) || ''
+    () =>
+      localStorage.getItem(STORAGE_KEYS.CUST_LANDMARK) ||
+      localStorage.getItem(STORAGE_KEYS.VILLAGE_LOCATION) ||
+      ''
   );
   const [custEmail, setCustEmail] = useState(
     () => localStorage.getItem(STORAGE_KEYS.CUST_EMAIL) || ''
@@ -76,32 +87,43 @@ export function CheckoutScreen({
   const parchiText = customParchi.trim();
   const latestWa = normalizeIndianWhatsApp(shop.whatsapp);
   const hasValidWa = isValidIndian12DigitWhatsApp(latestWa);
+  const shopOpen = isShopOpenForOrders(shop);
 
   function validateForm(): CustomerDetails | null {
     const name = custName.trim();
     const rawDigits = custPhone.replace(/\D/g, '');
     const landmark = custLandmark.trim();
 
-    if (!name || rawDigits.length < 10 || !landmark) {
+    if (
+      !name ||
+      rawDigits.length < 10 ||
+      (orderMode === 'delivery' && !landmark)
+    ) {
       setFormError(
         lang === 'bn'
           ? 'অনুগ্রহ করে আপনার নাম, ১০ সংখ্যার মোবাইল নম্বর এবং গ্রামের ল্যান্ডমার্ক লিখুন।'
-          : 'Please enter your Name, 10-digit Mobile Number, and Village Landmark.'
+          : orderMode === 'pickup'
+            ? 'Please enter your Name and 10-digit Mobile Number.'
+            : 'Please enter your Name, 10-digit Mobile Number, and Village Landmark.'
       );
       return null;
     }
 
     setFormError(null);
     const cleanPhone = rawDigits.slice(-10);
+    // Keep non-empty customerLandmark for Firestore security rule compatibility
+    const resolvedLandmark = landmark || 'Direct Shop Pickup (Counter)';
     localStorage.setItem(STORAGE_KEYS.CUST_NAME, name);
     localStorage.setItem(STORAGE_KEYS.CUST_PHONE, cleanPhone);
-    localStorage.setItem(STORAGE_KEYS.CUST_LANDMARK, landmark);
+    if (landmark) {
+      localStorage.setItem(STORAGE_KEYS.CUST_LANDMARK, landmark);
+    }
     localStorage.setItem(STORAGE_KEYS.CUST_EMAIL, custEmail.trim());
 
     return {
       name,
       phone: cleanPhone,
-      landmark,
+      landmark: resolvedLandmark,
       custEmail: custEmail.trim(),
       shopEmail: shopEmail.trim(),
     };
@@ -115,7 +137,9 @@ export function CheckoutScreen({
       await saveOrderToFirestore(saved, shop.ownerUid, currentUser.uid);
       const existing = loadOrders();
       const updated = existing.map((o) =>
-        o.orderId === saved.orderId ? { ...o, syncedToFirestore: true } : o
+        o.orderId === saved.orderId
+          ? { ...o, syncedToFirestore: true, status: 'placed' as const }
+          : o
       );
       saveOrders(updated);
       return { synced: true };
@@ -135,8 +159,12 @@ export function CheckoutScreen({
   ) {
     if (!isEmailJsConfigured()) {
       setStatusBanner({
-        type: hasSyncError ? 'error' : 'info',
-        message: `${prefixNote}EmailJS reminder: add YOUR_EMAILJS_PUBLIC_KEY, YOUR_SERVICE_ID, and YOUR_TEMPLATE_ID in src/config/appConfig.ts to enable email receipts.`,
+        type: hasSyncError ? 'error' : 'success',
+        message: `${prefixNote}${
+          lang === 'bn'
+            ? 'অর্ডার স্লিপ সংরক্ষিত হয়েছে।'
+            : 'Order slip recorded cleanly.'
+        }`,
       });
       return;
     }
@@ -170,7 +198,10 @@ export function CheckoutScreen({
       order_items: orderData.itemLinesText || 'None (Custom Parchi only)',
       custom_parchi: orderData.parchiText || 'None',
       order_total: orderData.totalDisplay,
-      payment_mode: 'Cash on Delivery (COD)',
+      payment_mode:
+        orderMode === 'pickup'
+          ? 'Direct Shop Order (Counter / Local)'
+          : 'Cash on Delivery (COD)',
       full_parchi_slip: orderData.msg,
     };
 
@@ -204,7 +235,14 @@ export function CheckoutScreen({
     const customer = validateForm();
     if (!customer) return;
 
-    const orderData = buildOrderSlip(shop, lines, total, customParchi, customer);
+    const orderData = buildOrderSlip(
+      shop,
+      lines,
+      total,
+      customParchi,
+      customer,
+      orderMode
+    );
     const waNumber = normalizeIndianWhatsApp(shop.whatsapp);
 
     if (!isValidIndian12DigitWhatsApp(waNumber)) {
@@ -234,13 +272,21 @@ export function CheckoutScreen({
         : `Saved (${saved.orderId})${cloudSuffix} & WhatsApp opened for +${waNumber}. `,
       Boolean(errorMsg)
     );
+    onOrderComplete?.();
   }
 
   async function handleCopyOrderSlip() {
     const customer = validateForm();
     if (!customer) return;
 
-    const orderData = buildOrderSlip(shop, lines, total, customParchi, customer);
+    const orderData = buildOrderSlip(
+      shop,
+      lines,
+      total,
+      customParchi,
+      customer,
+      orderMode
+    );
     const waNumber = normalizeIndianWhatsApp(shop.whatsapp);
     const waDisplay = isValidIndian12DigitWhatsApp(waNumber)
       ? `+${waNumber}`
@@ -274,13 +320,21 @@ export function CheckoutScreen({
             : `Order saved (${saved.orderId}${cloudSuffix}), but auto-copy was blocked by the browser.${errNote}`,
       });
     }
+    onOrderComplete?.();
   }
 
   async function handleEmailOnlyOrder() {
     const customer = validateForm();
     if (!customer) return;
 
-    const orderData = buildOrderSlip(shop, lines, total, customParchi, customer);
+    const orderData = buildOrderSlip(
+      shop,
+      lines,
+      total,
+      customParchi,
+      customer,
+      orderMode
+    );
     const saved = recordOrderToHistory(customer, orderData, 'email');
     const { synced, errorMsg } = await syncOrderToCloudIfPossible(saved);
     const cloudSuffix = synced
@@ -298,14 +352,85 @@ export function CheckoutScreen({
         : `Saved (${saved.orderId})${cloudSuffix}. `,
       Boolean(errorMsg)
     );
+    onOrderComplete?.();
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left Column: Address & Payment */}
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      {/* Left Column: Fulfillment Choice + Address + Payment */}
       <div className="space-y-4 lg:col-span-7">
-        <section className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5">
-          <h2 className="text-sm font-bold text-stone-900">
+        {!shopOpen && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-800">
+            {tr.shopClosedBanner}
+          </div>
+        )}
+
+        {/* Explicit Distinction: Village Parchi Home Delivery vs Direct Shop Order */}
+        <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-2xs sm:p-5">
+          <h2 className="font-display text-base font-bold text-stone-900">
+            {tr.orderMethodSection}
+          </h2>
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => onChangeOrderMode('delivery')}
+              className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition-all ${
+                orderMode === 'delivery'
+                  ? 'border-[#14532d] bg-[#eef6f1] shadow-xs'
+                  : 'border-stone-200 bg-white hover:border-[#14532d]/40'
+              }`}
+            >
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                  orderMode === 'delivery'
+                    ? 'bg-[#14532d] text-white'
+                    : 'bg-[#f5f8f6] text-[#14532d]'
+                }`}
+              >
+                <Truck className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-stone-900">
+                  {tr.homeDeliveryTitle}
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-stone-600">
+                  {tr.homeDeliveryDesc}
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onChangeOrderMode('pickup')}
+              className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition-all ${
+                orderMode === 'pickup'
+                  ? 'border-[#14532d] bg-[#eef6f1] shadow-xs'
+                  : 'border-stone-200 bg-white hover:border-[#14532d]/40'
+              }`}
+            >
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                  orderMode === 'pickup'
+                    ? 'bg-[#14532d] text-white'
+                    : 'bg-[#f5f8f6] text-[#14532d]'
+                }`}
+              >
+                <Store className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-stone-900">
+                  {tr.directShopTitle}
+                </p>
+                <p className="mt-0.5 text-[11px] leading-snug text-stone-600">
+                  {tr.directShopDesc}
+                </p>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-2xs sm:p-5">
+          <h2 className="font-display text-base font-bold text-stone-900">
             {tr.deliveryAddress}
           </h2>
 
@@ -323,7 +448,7 @@ export function CheckoutScreen({
                 value={custName}
                 onChange={(e) => setCustName(e.target.value)}
                 placeholder={tr.namePh}
-                className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#1b5e3a] focus:outline-none"
+                className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
               />
             </div>
 
@@ -344,7 +469,7 @@ export function CheckoutScreen({
                   setCustPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
                 }
                 placeholder={tr.phonePh}
-                className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#1b5e3a] focus:outline-none"
+                className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
               />
             </div>
 
@@ -353,15 +478,19 @@ export function CheckoutScreen({
                 htmlFor="custLandmark"
                 className="mb-1 block text-xs font-semibold text-stone-700"
               >
-                {tr.landmarkLabel}
+                {orderMode === 'pickup'
+                  ? tr.pickupAddressNote
+                  : tr.landmarkLabel}
               </label>
               <input
                 id="custLandmark"
                 type="text"
                 value={custLandmark}
                 onChange={(e) => setCustLandmark(e.target.value)}
-                placeholder={tr.landmarkPh}
-                className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#1b5e3a] focus:outline-none"
+                placeholder={
+                  orderMode === 'pickup' ? tr.pickupAddressPh : tr.landmarkPh
+                }
+                className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
               />
             </div>
 
@@ -379,7 +508,7 @@ export function CheckoutScreen({
                   value={custEmail}
                   onChange={(e) => setCustEmail(e.target.value)}
                   placeholder="customer@example.com"
-                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#1b5e3a] focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
                 />
               </div>
               <div>
@@ -395,30 +524,39 @@ export function CheckoutScreen({
                   value={shopEmail}
                   onChange={(e) => setShopEmail(e.target.value)}
                   placeholder="shop@example.com"
-                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#1b5e3a] focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-[#14532d] focus:outline-none"
                 />
               </div>
             </div>
           </div>
         </section>
 
-        <section className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5">
-          <h2 className="text-sm font-bold text-stone-900">
+        <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-2xs sm:p-5">
+          <h2 className="font-display text-base font-bold text-stone-900">
             {tr.paymentMethod}
           </h2>
-          <div className="mt-2.5 flex items-center gap-2.5 rounded-xl border border-[#cce5cc] bg-[#eef7ee] px-3.5 py-3 text-sm font-semibold text-[#1b5e3a]">
+          <div className="mt-2.5 flex items-center gap-2.5 rounded-2xl border border-[#14532d]/20 bg-[#eef6f1] px-4 py-3 text-sm font-semibold text-[#14532d]">
             <Check className="h-4 w-4 shrink-0" />
-            <span>{tr.codLabel}</span>
+            <span>
+              {orderMode === 'pickup' ? tr.payAtShopLabel : tr.codLabel}
+            </span>
           </div>
         </section>
       </div>
 
       {/* Right Column: Order Summary & Actions */}
       <div className="space-y-4 lg:col-span-5">
-        <section className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5">
-          <h2 className="text-sm font-bold text-stone-900">
-            {tr.orderSummary}
-          </h2>
+        <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-2xs sm:p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-stone-900">
+              {tr.orderSummary}
+            </h2>
+            <span className="text-xs font-bold text-[#14532d]">
+              {orderMode === 'pickup'
+                ? tr.orderMethodDirectBadge
+                : tr.orderMethodHomeBadge}
+            </span>
+          </div>
 
           <div className="mt-2 border-b border-stone-100 pb-2.5">
             <p className="text-sm font-bold text-stone-900">
@@ -429,14 +567,14 @@ export function CheckoutScreen({
             </p>
             <p
               className={`mt-1 text-xs font-semibold ${
-                hasValidWa ? 'text-[#1b5e3a]' : 'text-red-700'
+                hasValidWa ? 'text-[#14532d]' : 'text-red-700'
               }`}
             >
               {hasValidWa ? tr.orderGoesToWa(latestWa) : tr.waNotSet}
             </p>
           </div>
 
-          <div className="mt-3 space-y-1.5">
+          <div className="mt-3 space-y-2">
             {lines.length === 0 ? (
               <p className="text-xs text-stone-500">{tr.onlyCustomParchi}</p>
             ) : (
@@ -457,8 +595,8 @@ export function CheckoutScreen({
           </div>
 
           {parchiText && (
-            <div className="mt-3 rounded-xl border border-dashed border-[#d8c88c] bg-[#fffdf4] p-3 text-xs text-stone-800 whitespace-pre-wrap">
-              <p className="mb-1 font-bold text-stone-900">
+            <div className="mt-3 rounded-2xl border border-dashed border-[#14532d]/30 bg-[#eef6f1]/60 p-3 text-xs text-stone-800 whitespace-pre-wrap">
+              <p className="mb-1 font-bold text-[#14532d]">
                 {tr.customParchiTag}:
               </p>
               {parchiText}
@@ -467,7 +605,7 @@ export function CheckoutScreen({
 
           <div className="mt-4 flex items-center justify-between border-t border-stone-200 pt-3 text-base font-extrabold text-stone-900">
             <span>{tr.orderTotal}</span>
-            <span className="font-mono-nums">
+            <span className="font-mono-nums text-[#14532d]">
               {parchiText
                 ? total > 0
                   ? `₹${total} + Parchi`
@@ -478,12 +616,14 @@ export function CheckoutScreen({
         </section>
 
         {shop.ownerUid && !currentUser && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs text-stone-700">
-            <span className="flex-1 min-w-[180px]">{tr.checkoutSignInPrompt}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs text-stone-700">
+            <span className="flex-1 min-w-[180px]">
+              {tr.checkoutSignInPrompt}
+            </span>
             <button
               type="button"
               onClick={onSignInGoogle}
-              className="min-h-[36px] rounded-lg border border-stone-300 bg-[#14221b] px-3 text-xs font-bold text-white hover:bg-[#1e3328] whitespace-nowrap"
+              className="min-h-[38px] rounded-xl bg-[#14532d] px-3.5 text-xs font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
             >
               {tr.signInGoogleBtn}
             </button>
@@ -491,7 +631,7 @@ export function CheckoutScreen({
         )}
 
         {formError && (
-          <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
+          <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">
             {formError}
           </div>
         )}
@@ -500,7 +640,7 @@ export function CheckoutScreen({
           <button
             type="button"
             onClick={handleWhatsAppOrder}
-            className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#25d366] px-4 py-3 text-sm font-extrabold text-[#072f16] transition-colors hover:bg-[#1fc15c]"
+            className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#14532d] px-4 py-3 text-sm font-extrabold text-white transition-colors hover:bg-[#0f4022]"
           >
             <MessageCircle className="h-4 w-4 shrink-0" />
             <span>{tr.orderWhatsAppBtn}</span>
@@ -519,7 +659,7 @@ export function CheckoutScreen({
         <button
           type="button"
           onClick={handleEmailOnlyOrder}
-          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-[#1b5e3a] transition-colors hover:bg-stone-50"
+          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-[#14532d] transition-colors hover:bg-stone-50"
         >
           <Mail className="h-4 w-4 shrink-0" />
           <span>{tr.sendEmailBtn}</span>
@@ -527,9 +667,9 @@ export function CheckoutScreen({
 
         {statusBanner && (
           <div
-            className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+            className={`rounded-2xl border px-4 py-3 text-xs font-semibold ${
               statusBanner.type === 'success'
-                ? 'border-[#cce5cc] bg-[#eef7ee] text-[#1b5e3a]'
+                ? 'border-[#14532d]/20 bg-[#eef6f1] text-[#14532d]'
                 : statusBanner.type === 'error'
                   ? 'border-red-200 bg-red-50 text-red-700'
                   : 'border-blue-200 bg-blue-50 text-blue-800'

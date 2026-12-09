@@ -1,0 +1,320 @@
+import { useMemo, useState } from 'react';
+import { Grid2x2, Search, X } from 'lucide-react';
+import { CATEGORIES, SHOP_CATEGORY_IMAGES } from '../config/appConfig';
+import { getTranslator, translateCategory } from '../i18n/translations';
+import {
+  Category,
+  Language,
+  MarketplaceCategory,
+  ProductItem,
+  RadiusMetersOption,
+  Shop,
+} from '../types/parchi';
+import { isShopVisibleToCustomers } from '../utils/helpers';
+import { ProductCard } from './ProductCard';
+import { ShopCard } from './ShopCard';
+
+interface CategoriesScreenProps {
+  lang: Language;
+  shops: Shop[];
+  marketplaceProducts: ProductItem[];
+  customCategories: MarketplaceCategory[];
+  selectedCategory: Category;
+  radiusMeters: RadiusMetersOption;
+  activeShopId: string | null;
+  cart: Record<string, number>;
+  onSelectCategory: (cat: Category) => void;
+  onOpenShop: (shopId: string) => void;
+  onInspectProduct: (item: ProductItem, shop?: Shop) => void;
+  onUpdateQty: (item: ProductItem, delta: number, shop?: Shop) => void;
+  onBuyNow: (item: ProductItem, shop?: Shop) => void;
+}
+
+export function CategoriesScreen({
+  lang,
+  shops,
+  marketplaceProducts,
+  customCategories,
+  selectedCategory,
+  radiusMeters,
+  activeShopId,
+  cart,
+  onSelectCategory,
+  onOpenShop,
+  onInspectProduct,
+  onUpdateQty,
+  onBuyNow,
+}: CategoriesScreenProps) {
+  const tr = getTranslator(lang);
+  const [subCategoryFilter, setSubCategoryFilter] = useState<string>('ALL');
+  const [query, setQuery] = useState('');
+
+  const nearbyShops = useMemo(
+    () =>
+      shops
+        .filter(
+          (s) =>
+            Number(s.distanceMeters) <= radiusMeters &&
+            isShopVisibleToCustomers(s)
+        )
+        .sort((a, b) => a.distanceMeters - b.distanceMeters),
+    [shops, radiusMeters]
+  );
+
+  const nearbyById = useMemo(() => {
+    const map = new Map<string, Shop>();
+    for (const s of nearbyShops) map.set(s.id, s);
+    return map;
+  }, [nearbyShops]);
+
+  const q = query.trim().toLowerCase();
+
+  const matchingShops = useMemo(
+    () =>
+      nearbyShops.filter((s) => {
+        const catOk =
+          selectedCategory === 'All' || s.category === selectedCategory;
+        const qOk =
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          s.category.toLowerCase().includes(q) ||
+          (s.landmark || '').toLowerCase().includes(q);
+        return catOk && qOk;
+      }),
+    [nearbyShops, selectedCategory, q]
+  );
+
+  const matchingProducts = useMemo(() => {
+    const map = new Map<string, ProductItem>();
+    for (const mp of marketplaceProducts) {
+      if (mp.shopId && nearbyById.has(mp.shopId)) {
+        map.set(`${mp.shopId}::${mp.id}`, mp);
+      }
+    }
+    for (const shop of nearbyShops) {
+      for (const item of shop.items || []) {
+        const key = `${shop.id}::${item.id}`;
+        if (!map.has(key)) map.set(key, { ...item, shopId: shop.id });
+      }
+    }
+
+    return Array.from(map.values()).filter((p) => {
+      const parent = p.shopId ? nearbyById.get(p.shopId) : undefined;
+      if (selectedCategory !== 'All' && parent?.category !== selectedCategory) {
+        return false;
+      }
+      if (
+        subCategoryFilter !== 'ALL' &&
+        (p.category || '').toLowerCase() !== subCategoryFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (q) {
+        return (
+          p.name.toLowerCase().includes(q) ||
+          (p.brand || '').toLowerCase().includes(q) ||
+          (p.category || '').toLowerCase().includes(q) ||
+          p.unit.toLowerCase().includes(q) ||
+          (parent?.name || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [
+    marketplaceProducts,
+    nearbyShops,
+    nearbyById,
+    selectedCategory,
+    subCategoryFilter,
+    q,
+  ]);
+
+  return (
+    <div className="space-y-6">
+      {/* Category Picker Grid */}
+      <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_8px_rgba(17,28,22,0.04)] sm:p-5 space-y-4">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[#14532d]/70" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={tr.searchGlobalPh}
+            className="min-h-[48px] w-full rounded-2xl border border-stone-200 bg-[#f5f8f6] pl-11 pr-10 text-sm text-stone-900 placeholder:text-stone-500 focus:border-[#14532d] focus:bg-white focus:outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              aria-label={tr.clearSearch}
+              className="absolute right-2.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-200/60"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-5">
+          {CATEGORIES.map((cat) => {
+            const active = selectedCategory === cat;
+            const thumb = cat === 'All' ? null : SHOP_CATEGORY_IMAGES[cat];
+            const shopCount = nearbyShops.filter((s) =>
+              cat === 'All' ? true : s.category === cat
+            ).length;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => {
+                  onSelectCategory(cat);
+                  setSubCategoryFilter('ALL');
+                }}
+                className={`flex items-center gap-3 rounded-2xl border p-2.5 text-left transition-all ${
+                  active
+                    ? 'border-[#14532d] bg-[#14532d] text-white shadow-xs'
+                    : 'border-stone-200 bg-[#f5f8f6] text-stone-900 hover:border-[#14532d]/40 hover:bg-white'
+                }`}
+              >
+                <div
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl ${
+                    active
+                      ? 'bg-white/15 text-white'
+                      : 'bg-white text-[#14532d]'
+                  }`}
+                >
+                  {thumb ? (
+                    <img
+                      src={thumb}
+                      alt={translateCategory(lang, cat)}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <Grid2x2 className="h-5 w-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-extrabold sm:text-sm">
+                    {translateCategory(lang, cat)}
+                  </p>
+                  <p
+                    className={`font-mono-nums text-[11px] ${
+                      active ? 'text-emerald-100' : 'text-stone-500'
+                    }`}
+                  >
+                    {shopCount}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Optional Marketplace Custom Product Categories */}
+        {customCategories.length > 0 && (
+          <div className="flex items-center gap-2 overflow-x-auto pt-1 no-scrollbar">
+            <button
+              type="button"
+              onClick={() => setSubCategoryFilter('ALL')}
+              className={`min-h-[36px] rounded-xl px-3.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                subCategoryFilter === 'ALL'
+                  ? 'bg-[#14532d] text-white'
+                  : 'border border-stone-200 bg-white text-stone-700 hover:border-[#14532d]/40'
+              }`}
+            >
+              {tr.allCategoriesOpt}
+            </button>
+            {customCategories.map((c) => {
+              const active = subCategoryFilter === c.name;
+              const label = lang === 'bn' && c.labelBn ? c.labelBn : c.name;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setSubCategoryFilter(c.name)}
+                  className={`min-h-[36px] rounded-xl px-3.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                    active
+                      ? 'bg-[#14532d] text-white'
+                      : 'border border-stone-200 bg-white text-stone-700 hover:border-[#14532d]/40'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Matching Shops */}
+      {matchingShops.length > 0 && (
+        <section className="space-y-3.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="font-display text-lg font-bold text-stone-900">
+              {tr.nearbyShopsTitle}
+            </h2>
+            <span className="font-mono-nums text-xs font-semibold text-stone-500">
+              {matchingShops.length}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {matchingShops.map((shop) => (
+              <ShopCard
+                key={shop.id}
+                lang={lang}
+                shop={shop}
+                onOpenShop={onOpenShop}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Matching Products */}
+      <section className="space-y-3.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <h2 className="font-display text-lg font-bold text-stone-900">
+            {tr.popularProductsTitle}
+          </h2>
+          <span className="font-mono-nums text-xs font-semibold text-stone-500">
+            {tr.productsCount(matchingProducts.length)}
+          </span>
+        </div>
+
+        {matchingProducts.length === 0 ? (
+          <div className="rounded-2xl border border-stone-200 bg-white p-8 text-center text-sm text-stone-600">
+            {tr.noShopsInCat(
+              subCategoryFilter !== 'ALL'
+                ? subCategoryFilter
+                : translateCategory(lang, selectedCategory)
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4">
+            {matchingProducts.map((item) => {
+              const parent = item.shopId
+                ? nearbyById.get(item.shopId)
+                : undefined;
+              const qty =
+                parent && activeShopId === parent.id
+                  ? cart[item.id] || 0
+                  : 0;
+              return (
+                <ProductCard
+                  key={`cat-${item.shopId}-${item.id}`}
+                  lang={lang}
+                  item={item}
+                  shop={parent}
+                  qty={qty}
+                  showShopName
+                  onInspect={onInspectProduct}
+                  onUpdateQty={onUpdateQty}
+                  onBuyNow={onBuyNow}
+                />
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

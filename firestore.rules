@@ -26,6 +26,11 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isNotBlocked() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false;
+    }
+
     function isAdmin() {
       return isVerified() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
@@ -37,8 +42,16 @@ service cloud.firestore {
       return cat in ['Kirana', 'Vegetables', 'Dairy', 'Medicine'];
     }
 
+    function isValidApprovalStatus(status) {
+      return status in ['approved', 'pending', 'rejected'];
+    }
+
     function isValidChannel(ch) {
       return ch in ['whatsapp', 'copy', 'email'];
+    }
+
+    function isValidOrderStatus(status) {
+      return status in ['placed', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'];
     }
 
     function isValidShop(data) {
@@ -64,6 +77,13 @@ service cloud.firestore {
           'email',
           'ownerUid',
           'itemCount',
+          'isOpen',
+          'isFeatured',
+          'approvalStatus',
+          'description',
+          'bannerUrl',
+          'photoUrl',
+          'photoStoragePath',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -77,6 +97,13 @@ service cloud.firestore {
         (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
         isValidId(data.ownerUid) &&
         data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 5000 &&
+        (!('isOpen' in data) || data.isOpen is bool) &&
+        (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('approvalStatus' in data) || (data.approvalStatus is string && isValidApprovalStatus(data.approvalStatus))) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 400)) &&
+        (!('bannerUrl' in data) || (data.bannerUrl is string && data.bannerUrl.size() <= 200000)) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 200000)) &&
+        (!('photoStoragePath' in data) || (data.photoStoragePath is string && data.photoStoragePath.size() <= 300)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -108,7 +135,16 @@ service cloud.firestore {
           'name',
           'unit',
           'price',
+          'mrp',
+          'brand',
+          'description',
+          'category',
           'imageUrl',
+          'primaryImageUrl',
+          'images',
+          'isPopular',
+          'isSpecialOffer',
+          'offerLabel',
           'inStock',
           'createdAt',
           'updatedAt'
@@ -119,7 +155,38 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 60 &&
         data.price is number && data.price > 0 && data.price <= 1000000 &&
+        (!('mrp' in data) || (data.mrp is number && data.mrp >= 0 && data.mrp <= 1000000)) &&
+        (!('brand' in data) || (data.brand is string && data.brand.size() <= 80)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 600)) &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 60)) &&
         (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 200000)) &&
+        (!('primaryImageUrl' in data) || (data.primaryImageUrl is string && data.primaryImageUrl.size() <= 200000)) &&
+        (!('images' in data) || (
+          data.images is list &&
+          data.images.size() <= 8 &&
+          (
+            data.images.size() == 0 ||
+            (
+              data.images[0] is map &&
+              data.images[0].keys().hasAll(['id', 'url']) &&
+              data.images[0].keys().hasOnly([
+                'id',
+                'url',
+                'storagePath',
+                'isPrimary',
+                'name',
+                'sizeBytes',
+                'contentType',
+                'uploadedAt'
+              ]) &&
+              data.images[0].id is string && data.images[0].id.size() >= 1 && data.images[0].id.size() <= 128 &&
+              data.images[0].url is string && data.images[0].url.size() >= 1 && data.images[0].url.size() <= 200000
+            )
+          )
+        )) &&
+        (!('isPopular' in data) || data.isPopular is bool) &&
+        (!('isSpecialOffer' in data) || data.isSpecialOffer is bool) &&
+        (!('offerLabel' in data) || (data.offerLabel is string && data.offerLabel.size() <= 40)) &&
         data.inStock is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -160,7 +227,10 @@ service cloud.firestore {
           'total',
           'totalDisplay',
           'fullSlip',
-          'createdAt'
+          'status',
+          'statusUpdatedAt',
+          'createdAt',
+          'updatedAt'
         ]) &&
         isValidId(data.orderId) &&
         data.timestamp is string && data.timestamp.size() >= 10 && data.timestamp.size() <= 64 &&
@@ -191,7 +261,57 @@ service cloud.firestore {
         data.total is number && data.total >= 0 && data.total <= 10000000 &&
         data.totalDisplay is string && data.totalDisplay.size() >= 1 && data.totalDisplay.size() <= 120 &&
         data.fullSlip is string && data.fullSlip.size() >= 1 && data.fullSlip.size() <= 5000 &&
-        data.createdAt is timestamp;
+        (!('status' in data) || (data.status is string && isValidOrderStatus(data.status))) &&
+        (!('statusUpdatedAt' in data) || (data.statusUpdatedAt is string && data.statusUpdatedAt.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'role',
+          'isBlocked',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'role',
+          'isBlocked',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1000)) &&
+        data.role is string && data.role in ['customer', 'shopkeeper', 'admin'] &&
+        data.isBlocked is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCategoryDoc(data) {
+      return data.keys().hasAll(['id', 'name', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'labelBn', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        (!('labelBn' in data) || (data.labelBn is string && data.labelBn.size() <= 60)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminDoc(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.grantedAt is timestamp;
     }
 
     function isShopOwner(shopId) {
@@ -213,16 +333,87 @@ service cloud.firestore {
       );
     }
 
-    // Admin registry
+    // Admin registry (bootstrap primary admin or promoted admins)
     match /admins/{adminId} {
-      allow get: if isVerified() && request.auth.uid == adminId;
-      allow list, create, update, delete: if false;
+      allow get: if isVerified() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(adminId) &&
+        isValidAdminDoc(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().grantedAt == request.time;
+      allow delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // User profiles (PII protected: self or admin only; users cannot self-assign admin or unblock themselves)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerified() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        request.auth.uid == userId &&
+        incoming().uid == userId &&
+        incoming().isBlocked == false &&
+        incoming().role in ['customer', 'shopkeeper'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            request.auth.uid == userId &&
+            incoming().isBlocked == existing().isBlocked &&
+            incoming().email == existing().email &&
+            incoming().role in ['customer', 'shopkeeper'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'photoURL',
+              'role',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'photoURL',
+              'role',
+              'isBlocked',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Marketplace product categories (public read, admin-only write)
+    match /categories/{categoryId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(categoryId) &&
+        isValidCategoryDoc(incoming()) &&
+        incoming().id == categoryId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(categoryId);
     }
 
     // Connection check doc
     match /test/connection {
       allow get: if true;
       allow list, write: if false;
+    }
+
+    // Read-only collectionGroup support for marketplace product search & discovery
+    match /{path=**}/products/{productId} {
+      allow get, list: if true;
     }
 
     // Shops public storefront (writes strictly restricted to verified owner/admin)
@@ -232,31 +423,65 @@ service cloud.firestore {
       allow create: if isVerified() &&
         isValidId(shopId) &&
         isValidShop(incoming()) &&
+        isNotBlocked() &&
         incoming().id == shopId &&
         incoming().ownerUid == request.auth.uid &&
+        (!('isFeatured' in incoming()) || incoming().isFeatured == false) &&
+        (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'approved') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
       allow update: if isVerified() &&
         isValidId(shopId) &&
         isValidShop(incoming()) &&
-        (existing().ownerUid == request.auth.uid || isAdmin()) &&
+        isNotBlocked() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name',
-            'category',
-            'distanceMeters',
-            'landmark',
-            'deliveryInfo',
-            'whatsapp',
-            'email',
-            'updatedAt'
-          ]) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['itemCount', 'updatedAt'])
+          (
+            existing().ownerUid == request.auth.uid &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'category',
+                'distanceMeters',
+                'landmark',
+                'deliveryInfo',
+                'whatsapp',
+                'email',
+                'isOpen',
+                'description',
+                'bannerUrl',
+                'photoUrl',
+                'photoStoragePath',
+                'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['itemCount', 'updatedAt'])
+            )
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'category',
+              'distanceMeters',
+              'landmark',
+              'deliveryInfo',
+              'whatsapp',
+              'email',
+              'itemCount',
+              'isOpen',
+              'isFeatured',
+              'approvalStatus',
+              'description',
+              'bannerUrl',
+              'photoUrl',
+              'photoStoragePath',
+              'updatedAt'
+            ])
+          )
         );
 
       allow delete: if isVerified() &&
@@ -302,17 +527,21 @@ service cloud.firestore {
           isValidId(shopId) &&
           isValidId(productId) &&
           isValidProduct(incoming()) &&
+          isNotBlocked() &&
           incoming().id == productId &&
           incoming().shopId == shopId &&
-          incoming().ownerUid == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isShopOwnerOrCreating(shopId) || isAdmin());
+          (
+            (incoming().ownerUid == request.auth.uid && isShopOwnerOrCreating(shopId)) ||
+            isAdmin()
+          );
 
         allow update: if isVerified() &&
           isValidId(shopId) &&
           isValidId(productId) &&
           isValidProduct(incoming()) &&
+          isNotBlocked() &&
           incoming().id == existing().id &&
           incoming().shopId == existing().shopId &&
           incoming().ownerUid == existing().ownerUid &&
@@ -322,7 +551,16 @@ service cloud.firestore {
             'name',
             'unit',
             'price',
+            'mrp',
+            'brand',
+            'description',
+            'category',
             'imageUrl',
+            'primaryImageUrl',
+            'images',
+            'isPopular',
+            'isSpecialOffer',
+            'offerLabel',
             'inStock',
             'updatedAt'
           ]) &&
@@ -335,7 +573,7 @@ service cloud.firestore {
       }
     }
 
-    // Orders (PII protected: readable only by customer, shop owner, or admin; writes require verified auth + valid shop)
+    // Orders (PII protected: readable only by customer, shop owner, or admin; status updates restricted to shop owner or admin)
     match /orders/{orderId} {
       allow get: if isVerified() &&
         isValidId(orderId) &&
@@ -355,12 +593,28 @@ service cloud.firestore {
       allow create: if isVerified() &&
         isValidId(orderId) &&
         isValidOrder(incoming()) &&
+        isNotBlocked() &&
         incoming().customerUid == request.auth.uid &&
+        (!('status' in incoming()) || incoming().status == 'placed') &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/shops/$(incoming().shopId)) &&
         incoming().shopOwnerUid == get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid;
 
-      allow update: if false;
+      allow update: if isVerified() &&
+        isValidId(orderId) &&
+        isValidOrder(incoming()) &&
+        (existing().shopOwnerUid == request.auth.uid || isAdmin()) &&
+        incoming().orderId == existing().orderId &&
+        incoming().shopId == existing().shopId &&
+        incoming().shopOwnerUid == existing().shopOwnerUid &&
+        incoming().customerUid == existing().customerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'statusUpdatedAt',
+          'updatedAt'
+        ]);
 
       allow delete: if isVerified() &&
         isValidId(orderId) &&

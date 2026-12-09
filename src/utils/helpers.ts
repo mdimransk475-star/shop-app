@@ -1,6 +1,7 @@
 import {
   DEFAULT_SHOPS,
   EMAILJS_CONFIG,
+  MAX_PRODUCT_IMAGES,
   STORAGE_KEYS,
 } from '../config/appConfig';
 import {
@@ -8,7 +9,11 @@ import {
   CustomerDetails,
   Language,
   OrderChannel,
+  OrderMode,
   OrderRecord,
+  OrderStatus,
+  ProductImage,
+  ProductItem,
   Shop,
 } from '../types/parchi';
 
@@ -114,11 +119,11 @@ export function isValidIndian12DigitWhatsApp(digits: string): boolean {
 
 export function compressImageFile(
   file: File,
-  maxWidth = 300,
-  quality = 0.7
+  maxWidth = 360,
+  quality = 0.74
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (!file || !file.type.startsWith('image/')) {
+    if (!file) {
       reject(new Error('Please select a valid image file.'));
       return;
     }
@@ -128,7 +133,8 @@ export function compressImageFile(
       const img = new Image();
       img.onerror = () => reject(new Error('Invalid image file.'));
       img.onload = () => {
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const largest = Math.max(img.width, img.height);
+        const scale = largest > maxWidth ? maxWidth / largest : 1;
         const targetW = Math.max(1, Math.round(img.width * scale));
         const targetH = Math.max(1, Math.round(img.height * scale));
 
@@ -144,12 +150,143 @@ export function compressImageFile(
         ctx.fillRect(0, 0, targetW, targetH);
         ctx.drawImage(img, 0, 0, targetW, targetH);
 
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+        if (dataUrl.length > 65000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+        }
+        if (dataUrl.length > 65000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.42);
+        }
+        resolve(dataUrl);
       };
       img.src = String(e.target?.result || '');
     };
     reader.readAsDataURL(file);
   });
+}
+
+/**
+ * Backward-compatible product image list resolver.
+ * Supports products with `images[]` as well as legacy products that only have `imageUrl` or `primaryImageUrl`.
+ */
+export function getProductImages(item: ProductItem): ProductImage[] {
+  const list: ProductImage[] = [];
+  const seenUrls = new Set<string>();
+
+  if (Array.isArray(item.images)) {
+    for (const img of item.images) {
+      const cleanUrl = String(img?.url || '').trim();
+      if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
+      seenUrls.add(cleanUrl);
+      list.push({
+        id: String(img.id || `img_${list.length}`),
+        url: cleanUrl,
+        ...(img.storagePath ? { storagePath: img.storagePath } : {}),
+        isPrimary: Boolean(img.isPrimary),
+        ...(img.name ? { name: img.name } : {}),
+        ...(typeof img.sizeBytes === 'number' ? { sizeBytes: img.sizeBytes } : {}),
+        ...(img.contentType ? { contentType: img.contentType } : {}),
+        ...(img.uploadedAt ? { uploadedAt: img.uploadedAt } : {}),
+      });
+    }
+  }
+
+  const fallbackPrimary = String(
+    item.primaryImageUrl || item.imageUrl || ''
+  ).trim();
+  if (fallbackPrimary && !seenUrls.has(fallbackPrimary)) {
+    list.unshift({
+      id: 'legacy-primary',
+      url: fallbackPrimary,
+      isPrimary: true,
+    });
+  }
+
+  if (list.length > 0) {
+    const hasPrimaryFlag = list.some((img) => img.isPrimary);
+    if (!hasPrimaryFlag) {
+      list[0] = { ...list[0], isPrimary: true };
+    } else {
+      const primaryIdx = list.findIndex((img) => img.isPrimary);
+      if (primaryIdx > 0) {
+        const [primaryItem] = list.splice(primaryIdx, 1);
+        list.unshift(primaryItem);
+      }
+    }
+  }
+
+  return list.slice(0, MAX_PRODUCT_IMAGES);
+}
+
+export function getPrimaryProductImageUrl(item: ProductItem): string {
+  const imgs = getProductImages(item);
+  if (imgs.length > 0) return imgs[0].url;
+  return String(item.primaryImageUrl || item.imageUrl || '').trim();
+}
+
+export function syncProductImageFields(rawImages: ProductImage[]): {
+  images: ProductImage[];
+  primaryImageUrl: string;
+  imageUrl: string;
+} {
+  const cleaned: ProductImage[] = [];
+  const seen = new Set<string>();
+  for (const img of rawImages.slice(0, MAX_PRODUCT_IMAGES)) {
+    const url = String(img?.url || '').trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    cleaned.push({
+      id: String(img.id || `img_${cleaned.length}_${Date.now().toString(36)}`).slice(0, 128),
+      url: url.slice(0, 200000),
+      ...(img.storagePath ? { storagePath: String(img.storagePath).slice(0, 300) } : {}),
+      isPrimary: Boolean(img.isPrimary),
+      ...(img.name ? { name: String(img.name).slice(0, 80) } : {}),
+      ...(typeof img.sizeBytes === 'number' ? { sizeBytes: Math.max(0, Math.round(img.sizeBytes)) } : {}),
+      ...(img.contentType ? { contentType: String(img.contentType).slice(0, 60) } : {}),
+      ...(img.uploadedAt ? { uploadedAt: String(img.uploadedAt).slice(0, 64) } : {}),
+    });
+  }
+
+  if (cleaned.length === 0) {
+    return { images: [], primaryImageUrl: '', imageUrl: '' };
+  }
+
+  let primaryIdx = cleaned.findIndex((i) => i.isPrimary);
+  if (primaryIdx < 0) primaryIdx = 0;
+
+  const normalized = cleaned.map((img, idx) => ({
+    ...img,
+    isPrimary: idx === primaryIdx,
+  }));
+
+  if (primaryIdx > 0) {
+    const [picked] = normalized.splice(primaryIdx, 1);
+    normalized.unshift(picked);
+  }
+
+  const primaryUrl = normalized[0].url;
+  return {
+    images: normalized,
+    primaryImageUrl: primaryUrl,
+    imageUrl: primaryUrl,
+  };
+}
+
+export function getDiscountPercent(price: number, mrp?: number): number {
+  const selling = Number(price || 0);
+  const original = Number(mrp || 0);
+  if (!Number.isFinite(selling) || !Number.isFinite(original) || original <= selling || original <= 0) {
+    return 0;
+  }
+  return Math.round(((original - selling) / original) * 100);
+}
+
+export function isShopVisibleToCustomers(shop: Shop): boolean {
+  return shop.approvalStatus !== 'rejected' && shop.approvalStatus !== 'pending';
+}
+
+export function isShopOpenForOrders(shop: Shop): boolean {
+  return shop.isOpen !== false;
 }
 
 export function getCartStats(
@@ -174,12 +311,17 @@ export function getCartStats(
   return { count, total, lines };
 }
 
+export function getShopCoverImage(shop: Shop): string {
+  return String(shop.photoUrl || shop.bannerUrl || '').trim();
+}
+
 export function buildOrderSlip(
   shop: Shop,
   lines: CartLine[],
   total: number,
   customParchi: string,
-  customer: CustomerDetails
+  customer: CustomerDetails,
+  orderMode: OrderMode = 'delivery'
 ) {
   const parchiText = customParchi.trim();
   const itemLinesText =
@@ -192,8 +334,14 @@ export function buildOrderSlip(
           .join('\n')
       : '';
 
+  const fulfillmentLabel =
+    orderMode === 'pickup'
+      ? 'Direct Shop Order (Self-Pickup / Direct Counter)'
+      : 'Village Parchi Home Delivery';
+
   let msg = `*NEW VILLAGE PARCHI ORDER*\n`;
-  msg += `*Shop:* ${shop.name}\n\n`;
+  msg += `*Shop:* ${shop.name}\n`;
+  msg += `*Order Type:* ${fulfillmentLabel}\n\n`;
 
   if (itemLinesText) {
     msg += `*Items:*\n${itemLinesText}\n\n`;
@@ -210,11 +358,11 @@ export function buildOrderSlip(
       : 'As per Custom Parchi';
 
   msg += `*Order Total:* ${totalDisplay}\n`;
-  msg += `*Payment:* Cash on Delivery (COD)\n\n`;
+  msg += `*Payment:* ${orderMode === 'pickup' ? 'Pay at Shop Counter / Cash' : 'Cash on Delivery (COD)'}\n\n`;
   msg += `*Customer Details:*\n`;
   msg += `Name: ${customer.name}\n`;
   msg += `Phone: ${customer.phone}\n`;
-  msg += `Landmark: ${customer.landmark}`;
+  msg += `${orderMode === 'pickup' ? 'Pickup Note / Para' : 'Landmark'}: ${customer.landmark}`;
   if (customer.custEmail) {
     msg += `\nEmail: ${customer.custEmail}`;
   }
@@ -249,6 +397,8 @@ export function recordOrderToHistory(
     total: Number(orderData.total || 0),
     totalDisplay: orderData.totalDisplay,
     fullSlip: orderData.msg,
+    status: 'placed' as OrderStatus,
+    statusUpdatedAt: new Date().toISOString(),
   };
   orders.unshift(entry);
   if (orders.length > 200) orders.length = 200;
