@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "Shop": {
+      "title": "Shop",
+      "description": "A local village storefront within delivery range.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique slug identifier for the shop.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the shop.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "description": "Store category.",
+          "enum": ["Kirana", "Vegetables", "Dairy", "Medicine"]
+        },
+        "distanceMeters": {
+          "type": "integer",
+          "description": "Distance from village center in meters."
+        },
+        "landmark": {
+          "type": "string",
+          "description": "Optional village landmark.",
+          "maxLength": 160
+        },
+        "deliveryInfo": {
+          "type": "string",
+          "description": "Optional delivery timing or fee summary.",
+          "maxLength": 120
+        },
+        "whatsapp": {
+          "type": "string",
+          "description": "12-digit Indian WhatsApp number starting with 91.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^91\\d{10}$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional shop contact email for order copies.",
+          "maxLength": 120
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shopkeeper who owns this shop.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Cached count of products in the shop's products subcollection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the shop was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the shop was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "distanceMeters",
+        "whatsapp",
+        "ownerUid",
+        "itemCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShopSecret": {
+      "title": "ShopSecret",
+      "description": "Private shopkeeper PIN configuration isolated from public storefront reads.",
+      "type": "object",
+      "properties": {
+        "pin": {
+          "type": "string",
+          "description": "4 to 8 digit shopkeeper PIN.",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^\\d{4,8}$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shopkeeper.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when PIN was updated."
+        }
+      },
+      "required": ["pin", "ownerUid", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "A catalog product belonging to a shop.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique product identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "description": "Parent shop identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shopkeeper.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Product name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "unit": {
+          "type": "string",
+          "description": "Weight or unit label.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "price": {
+          "type": "number",
+          "description": "Unit price in INR."
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Optional compressed JPEG data URL or image URL.",
+          "maxLength": 200000
+        },
+        "inStock": {
+          "type": "boolean",
+          "description": "Whether the product is currently in stock."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when product was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when product was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "shopId",
+        "ownerUid",
+        "name",
+        "unit",
+        "price",
+        "inStock",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "A customer Village Parchi COD order record with PII isolated to customer and shop owner.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "description": "Human-readable order code.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp string for client display."
+        },
+        "channel": {
+          "type": "string",
+          "description": "Submission channel used at checkout.",
+          "enum": ["whatsapp", "copy", "email"]
+        },
+        "shopId": {
+          "type": "string",
+          "description": "Target shop ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopName": {
+          "type": "string",
+          "description": "Snapshot of shop name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "shopOwnerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the target shop owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the customer who placed the order.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "description": "10-digit customer mobile number.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{10}$"
+        },
+        "customerLandmark": {
+          "type": "string",
+          "description": "Village / Para / Landmark.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "customerEmail": {
+          "type": "string",
+          "description": "Optional customer email.",
+          "maxLength": 120
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list of up to 50 ordered line items."
+        },
+        "customParchi": {
+          "type": "string",
+          "description": "Optional handwritten Custom Parchi text.",
+          "maxLength": 2000
+        },
+        "total": {
+          "type": "number",
+          "description": "Numeric subtotal of catalog items."
+        },
+        "totalDisplay": {
+          "type": "string",
+          "description": "Formatted order total string.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fullSlip": {
+          "type": "string",
+          "description": "Formatted parchi slip text.",
+          "minLength": 1,
+          "maxLength": 5000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was created."
+        }
+      },
+      "required": [
+        "orderId",
+        "timestamp",
+        "channel",
+        "shopId",
+        "shopName",
+        "shopOwnerUid",
+        "customerUid",
+        "customerName",
+        "customerPhone",
+        "customerLandmark",
+        "items",
+        "total",
+        "totalDisplay",
+        "fullSlip",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/Shop" },
+      "description": "Public storefront directory of village shops."
+    },
+    "/shops/{shopId}/secrets/{secretId}": {
+      "schema": { "$ref": "#/entities/ShopSecret" },
+      "description": "Private shopkeeper PIN configuration owned by the shopkeeper."
+    },
+    "/shops/{shopId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Real-time product catalog items belonging to a shop."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders visible only to the placing customer, the target shop owner, or an admin."
+    }
+  }
+}

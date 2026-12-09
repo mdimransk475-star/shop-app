@@ -1,17 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
 import { Check, Copy, Mail, MessageCircle } from 'lucide-react';
 import { EMAILJS_CONFIG, STORAGE_KEYS } from '../config/appConfig';
+import { formatFirebaseErrorMessage } from '../firebase';
 import { getTranslator } from '../i18n/translations';
-import { CustomerDetails, Language, Shop } from '../types/parchi';
+import { saveOrderToFirestore } from '../services/firestoreService';
+import {
+  CustomerDetails,
+  Language,
+  OrderRecord,
+  Shop,
+} from '../types/parchi';
 import {
   buildOrderSlip,
   copyTextToClipboard,
   getCartStats,
   isEmailJsConfigured,
   isValidIndian12DigitWhatsApp,
+  loadOrders,
   normalizeIndianWhatsApp,
   openWhatsAppAnchor,
   recordOrderToHistory,
+  saveOrders,
 } from '../utils/helpers';
 
 interface CheckoutScreenProps {
@@ -19,6 +29,8 @@ interface CheckoutScreenProps {
   shop: Shop;
   cart: Record<string, number>;
   customParchi: string;
+  currentUser: User | null;
+  onSignInGoogle: () => Promise<void>;
 }
 
 interface StatusState {
@@ -31,6 +43,8 @@ export function CheckoutScreen({
   shop,
   cart,
   customParchi,
+  currentUser,
+  onSignInGoogle,
 }: CheckoutScreenProps) {
   const tr = getTranslator(lang);
 
@@ -93,14 +107,35 @@ export function CheckoutScreen({
     };
   }
 
+  async function syncOrderToCloudIfPossible(
+    saved: OrderRecord
+  ): Promise<{ synced: boolean; errorMsg?: string }> {
+    if (!currentUser || !shop.ownerUid) return { synced: false };
+    try {
+      await saveOrderToFirestore(saved, shop.ownerUid, currentUser.uid);
+      const existing = loadOrders();
+      const updated = existing.map((o) =>
+        o.orderId === saved.orderId ? { ...o, syncedToFirestore: true } : o
+      );
+      saveOrders(updated);
+      return { synced: true };
+    } catch (err) {
+      return {
+        synced: false,
+        errorMsg: formatFirebaseErrorMessage(err, lang, 'write'),
+      };
+    }
+  }
+
   function triggerOrderEmail(
     customer: CustomerDetails,
     orderData: ReturnType<typeof buildOrderSlip>,
-    prefixNote = ''
+    prefixNote = '',
+    hasSyncError = false
   ) {
     if (!isEmailJsConfigured()) {
       setStatusBanner({
-        type: 'info',
+        type: hasSyncError ? 'error' : 'info',
         message: `${prefixNote}EmailJS reminder: add YOUR_EMAILJS_PUBLIC_KEY, YOUR_SERVICE_ID, and YOUR_TEMPLATE_ID in src/config/appConfig.ts to enable email receipts.`,
       });
       return;
@@ -108,7 +143,7 @@ export function CheckoutScreen({
 
     if (typeof window.emailjs === 'undefined') {
       setStatusBanner({
-        type: 'info',
+        type: hasSyncError ? 'error' : 'info',
         message: `${prefixNote}EmailJS SDK unavailable offline. WhatsApp and Copy Order Slip still work.`,
       });
       return;
@@ -165,7 +200,7 @@ export function CheckoutScreen({
       });
   }
 
-  function handleWhatsAppOrder() {
+  async function handleWhatsAppOrder() {
     const customer = validateForm();
     if (!customer) return;
 
@@ -183,10 +218,21 @@ export function CheckoutScreen({
 
     const saved = recordOrderToHistory(customer, orderData, 'whatsapp');
     openWhatsAppAnchor(waNumber, orderData.msg);
+    const { synced, errorMsg } = await syncOrderToCloudIfPossible(saved);
+    const cloudSuffix = synced
+      ? lang === 'bn'
+        ? ' (Firestore-এ সেভ হয়েছে)'
+        : ' (synced to Firestore)'
+      : errorMsg
+        ? ` (${errorMsg})`
+        : '';
     triggerOrderEmail(
       customer,
       orderData,
-      `Saved (${saved.orderId}) & WhatsApp opened for +${waNumber}. `
+      lang === 'bn'
+        ? `সেভ হয়েছে (${saved.orderId})${cloudSuffix} এবং +${waNumber}-এ WhatsApp খোলা হয়েছে। `
+        : `Saved (${saved.orderId})${cloudSuffix} & WhatsApp opened for +${waNumber}. `,
+      Boolean(errorMsg)
     );
   }
 
@@ -203,27 +249,55 @@ export function CheckoutScreen({
 
     const saved = recordOrderToHistory(customer, orderData, 'copy');
     const copied = await copyTextToClipboard(fullCopyText);
+    const { synced, errorMsg } = await syncOrderToCloudIfPossible(saved);
+    const cloudSuffix = synced
+      ? lang === 'bn'
+        ? ' ও Firestore'
+        : ' & Firestore'
+      : '';
+    const errNote = errorMsg ? ` (${errorMsg})` : '';
 
     if (copied) {
       setStatusBanner({
-        type: 'success',
-        message: `Order slip saved (${saved.orderId}) & copied! Paste directly in WhatsApp (${waDisplay}) or SMS.`,
+        type: errorMsg ? 'error' : 'success',
+        message:
+          lang === 'bn'
+            ? `অর্ডার স্লিপ সেভ হয়েছে (${saved.orderId}${cloudSuffix}) ও কপি হয়েছে! WhatsApp (${waDisplay}) বা SMS-এ পেস্ট করুন।${errNote}`
+            : `Order slip saved (${saved.orderId}${cloudSuffix}) & copied! Paste directly in WhatsApp (${waDisplay}) or SMS.${errNote}`,
       });
     } else {
       setStatusBanner({
         type: 'error',
-        message: `Order saved (${saved.orderId}), but auto-copy was blocked by the browser.`,
+        message:
+          lang === 'bn'
+            ? `অর্ডার সেভ হয়েছে (${saved.orderId}${cloudSuffix}), কিন্তু ব্রাউজার অটো-কপি ব্লক করেছে।${errNote}`
+            : `Order saved (${saved.orderId}${cloudSuffix}), but auto-copy was blocked by the browser.${errNote}`,
       });
     }
   }
 
-  function handleEmailOnlyOrder() {
+  async function handleEmailOnlyOrder() {
     const customer = validateForm();
     if (!customer) return;
 
     const orderData = buildOrderSlip(shop, lines, total, customParchi, customer);
     const saved = recordOrderToHistory(customer, orderData, 'email');
-    triggerOrderEmail(customer, orderData, `Saved (${saved.orderId}). `);
+    const { synced, errorMsg } = await syncOrderToCloudIfPossible(saved);
+    const cloudSuffix = synced
+      ? lang === 'bn'
+        ? ' (Firestore-এ সেভ হয়েছে)'
+        : ' (synced to Firestore)'
+      : errorMsg
+        ? ` (${errorMsg})`
+        : '';
+    triggerOrderEmail(
+      customer,
+      orderData,
+      lang === 'bn'
+        ? `সেভ হয়েছে (${saved.orderId})${cloudSuffix}। `
+        : `Saved (${saved.orderId})${cloudSuffix}. `,
+      Boolean(errorMsg)
+    );
   }
 
   return (
@@ -402,6 +476,19 @@ export function CheckoutScreen({
             </span>
           </div>
         </section>
+
+        {shop.ownerUid && !currentUser && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs text-stone-700">
+            <span className="flex-1 min-w-[180px]">{tr.checkoutSignInPrompt}</span>
+            <button
+              type="button"
+              onClick={onSignInGoogle}
+              className="min-h-[36px] rounded-lg border border-stone-300 bg-[#14221b] px-3 text-xs font-bold text-white hover:bg-[#1e3328] whitespace-nowrap"
+            >
+              {tr.signInGoogleBtn}
+            </button>
+          </div>
+        )}
 
         {formError && (
           <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">

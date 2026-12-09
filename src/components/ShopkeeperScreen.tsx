@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   ChevronDown,
   ChevronUp,
@@ -12,7 +13,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { MAX_RADIUS_METERS } from '../config/appConfig';
+import type { SyncLocalResult } from '../App';
+import { APP_ADMIN_EMAIL, formatFirebaseErrorMessage } from '../firebase';
 import { getTranslator, translateCategory } from '../i18n/translations';
+import {
+  deleteOrderInFirestore,
+  subscribeOwnerOrders,
+  verifyShopPinInFirestore,
+} from '../services/firestoreService';
 import {
   Language,
   OrderRecord,
@@ -37,14 +45,22 @@ interface ShopkeeperScreenProps {
   unlockedShops: string[];
   editorShopId: string | null;
   initialShowOnboarding: boolean;
+  currentUser: User | null;
+  localOnlyCount: number;
+  onSignInGoogle: () => Promise<void>;
+  onSignOutGoogle: () => Promise<void>;
+  onSyncLocalShops: () => Promise<SyncLocalResult>;
   onSelectEditorShop: (shopId: string | null) => void;
   onUnlockShop: (shopId: string) => void;
   onLockShop: (shopId: string) => void;
   onLogoutAll: () => void;
-  onCreateShop: (shop: Shop) => boolean;
-  onUpdateShop: (updated: Shop) => boolean;
-  onDeleteShop: (shopId: string) => void;
-  onClearAllShops: () => void;
+  onCreateShop: (shop: Shop, pin: string) => Promise<boolean>;
+  onUpdateShopDetails: (updated: Shop, newPin?: string) => Promise<boolean>;
+  onAddProduct: (shop: Shop, item: ProductItem) => Promise<boolean>;
+  onUpdateProduct: (shop: Shop, updatedItem: ProductItem) => Promise<boolean>;
+  onDeleteProduct: (shop: Shop, productId: string) => Promise<boolean>;
+  onDeleteShop: (shopId: string) => Promise<void>;
+  onClearAllShops: () => Promise<void>;
   onRequestConfirm: (opts: {
     message: string;
     danger?: boolean;
@@ -64,11 +80,7 @@ const SHOP_CATEGORIES: ShopCategory[] = [
   'Medicine',
 ];
 
-function WhatsAppHint({
-  digits,
-}: {
-  digits: string;
-}) {
+function WhatsAppHint({ digits }: { digits: string }) {
   if (!digits) {
     return (
       <p className="mt-1 text-[11px] text-stone-500">
@@ -106,7 +118,7 @@ interface EditorProductRowProps {
   lang: Language;
   item: ProductItem;
   shopName: string;
-  onSaveItem: (updatedItem: ProductItem) => void;
+  onSaveItem: (updatedItem: ProductItem) => Promise<void>;
   onDeleteItem: (item: ProductItem) => void;
   onImageError: (msg: string) => void;
   onImageReady: (msg: string) => void;
@@ -126,6 +138,7 @@ function EditorProductRow({
   const [price, setPrice] = useState(String(item.price));
   const [imageData, setImageData] = useState(item.imageUrl || '');
   const [inStock, setInStock] = useState(item.inStock !== false);
+  const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -154,7 +167,7 @@ function EditorProductRow({
     }
   }
 
-  function handleSave() {
+  async function handleSave() {
     const cleanName = name.trim();
     const cleanUnit = unit.trim();
     const numPrice = Number(price);
@@ -168,14 +181,19 @@ function EditorProductRow({
       return;
     }
 
-    onSaveItem({
-      ...item,
-      name: cleanName,
-      unit: cleanUnit,
-      price: Math.round(numPrice),
-      imageUrl: imageData.trim(),
-      inStock,
-    });
+    setSaving(true);
+    try {
+      await onSaveItem({
+        ...item,
+        name: cleanName,
+        unit: cleanUnit,
+        price: Math.round(numPrice),
+        imageUrl: imageData.trim(),
+        inStock,
+      });
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -290,8 +308,9 @@ function EditorProductRow({
           </button>
           <button
             type="button"
+            disabled={saving}
             onClick={handleSave}
-            className="min-h-[40px] rounded-xl bg-[#14221b] px-4 py-2 text-xs font-bold text-white hover:bg-[#1e3328]"
+            className="min-h-[40px] rounded-xl bg-[#14221b] px-4 py-2 text-xs font-bold text-white hover:bg-[#1e3328] disabled:opacity-60"
           >
             {tr.saveChanges}
           </button>
@@ -307,12 +326,20 @@ export function ShopkeeperScreen({
   unlockedShops,
   editorShopId,
   initialShowOnboarding,
+  currentUser,
+  localOnlyCount,
+  onSignInGoogle,
+  onSignOutGoogle,
+  onSyncLocalShops,
   onSelectEditorShop,
   onUnlockShop,
   onLockShop,
   onLogoutAll,
   onCreateShop,
-  onUpdateShop,
+  onUpdateShopDetails,
+  onAddProduct,
+  onUpdateProduct,
+  onDeleteProduct,
   onDeleteShop,
   onClearAllShops,
   onRequestConfirm,
@@ -323,6 +350,8 @@ export function ShopkeeperScreen({
   const [showAddShopForm, setShowAddShopForm] = useState(
     () => !hasShops || initialShowOnboarding
   );
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const [syncBanner, setSyncBanner] = useState<BannerState | null>(null);
 
   // Add My Shop form state
   const [newShopName, setNewShopName] = useState('');
@@ -335,16 +364,25 @@ export function ShopkeeperScreen({
   const [newShopPin, setNewShopPin] = useState('');
   const [newShopEmail, setNewShopEmail] = useState('');
   const [newShopBanner, setNewShopBanner] = useState<BannerState | null>(null);
+  const [creatingShop, setCreatingShop] = useState(false);
 
   // PIN login state
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
+  const [verifyingPin, setVerifyingPin] = useState(false);
 
   // Selected shop edit state
   const selectedShop =
     shops.find((s) => s.id === editorShopId) || shops[0] || null;
+  const isOwnerOrAdmin = selectedShop
+    ? !selectedShop.ownerUid ||
+      (currentUser !== null &&
+        (selectedShop.ownerUid === currentUser.uid ||
+          (currentUser.email === APP_ADMIN_EMAIL &&
+            currentUser.emailVerified)))
+    : false;
   const isUnlocked = selectedShop
-    ? unlockedShops.includes(selectedShop.id)
+    ? unlockedShops.includes(selectedShop.id) && isOwnerOrAdmin
     : false;
 
   const [editShopName, setEditShopName] = useState('');
@@ -358,6 +396,7 @@ export function ShopkeeperScreen({
   const [editShopNewPin, setEditShopNewPin] = useState('');
   const [shopDetailsBanner, setShopDetailsBanner] =
     useState<BannerState | null>(null);
+  const [savingShopDetails, setSavingShopDetails] = useState(false);
 
   // Add new product state
   const [newItemName, setNewItemName] = useState('');
@@ -365,11 +404,15 @@ export function ShopkeeperScreen({
   const [newItemPrice, setNewItemPrice] = useState('');
   const [newItemImageData, setNewItemImageData] = useState('');
   const [newItemInStock, setNewItemInStock] = useState(true);
+  const [addingProduct, setAddingProduct] = useState(false);
   const [editorBanner, setEditorBanner] = useState<BannerState | null>(null);
   const newItemFileRef = useRef<HTMLInputElement>(null);
 
-  // Order history state
-  const [orders, setOrders] = useState<OrderRecord[]>(() => loadOrders());
+  // Order history state (localStorage + real-time Firestore orders)
+  const [localOrders, setLocalOrders] = useState<OrderRecord[]>(() =>
+    loadOrders()
+  );
+  const [remoteOrders, setRemoteOrders] = useState<OrderRecord[]>([]);
   const [showAllUnlockedOrders, setShowAllUnlockedOrders] = useState(false);
   const [expandedOrderIds, setExpandedOrderIds] = useState<
     Record<string, boolean>
@@ -383,13 +426,34 @@ export function ShopkeeperScreen({
     }
   }, [hasShops]);
 
+  // Real-time owner orders subscription from Firestore
+  useEffect(() => {
+    if (!currentUser) {
+      setRemoteOrders([]);
+      return;
+    }
+    const unsubscribe = subscribeOwnerOrders(
+      currentUser.uid,
+      (orders) => {
+        setRemoteOrders(orders);
+      },
+      (err) => {
+        setHistoryBanner({
+          type: 'error',
+          message: formatFirebaseErrorMessage(err, lang, 'read'),
+        });
+      }
+    );
+    return unsubscribe;
+  }, [currentUser?.uid, lang]);
+
   useEffect(() => {
     setPinInput('');
     setPinError(null);
     setShopDetailsBanner(null);
     setEditorBanner(null);
     setHistoryBanner(null);
-    setOrders(loadOrders());
+    setLocalOrders(loadOrders());
 
     if (selectedShop) {
       setEditShopName(selectedShop.name);
@@ -407,7 +471,28 @@ export function ShopkeeperScreen({
     }
   }, [selectedShop?.id, isUnlocked]);
 
-  function handleCreateShopSubmit() {
+  const mergedOrders = useMemo(() => {
+    const byId = new Map<string, OrderRecord>();
+    for (const lo of localOrders) {
+      byId.set(lo.orderId, lo);
+    }
+    for (const ro of remoteOrders) {
+      byId.set(ro.orderId, ro);
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [localOrders, remoteOrders]);
+
+  async function handleCreateShopSubmit() {
+    if (!currentUser) {
+      setNewShopBanner({
+        type: 'error',
+        message: tr.signInRequiredToCreateShop,
+      });
+      return;
+    }
+
     const cleanName = newShopName.trim();
     const dist = Math.round(Number(newShopDistance));
     const normalizedWa = normalizeIndianWhatsApp(newShopWhatsapp);
@@ -418,29 +503,28 @@ export function ShopkeeperScreen({
     if (!cleanName) {
       setNewShopBanner({
         type: 'error',
-        message: 'Please enter a non-empty Shop Name.',
+        message: tr.errShopNameEmpty,
       });
       return;
     }
     if (!Number.isFinite(dist) || dist <= 0) {
       setNewShopBanner({
         type: 'error',
-        message: 'Please enter a valid Distance in meters (> 0).',
+        message: tr.errShopDistInvalid,
       });
       return;
     }
     if (!isValidIndian12DigitWhatsApp(normalizedWa)) {
       setNewShopBanner({
         type: 'error',
-        message:
-          'Invalid WhatsApp number. Enter 12 digits starting with 91 (e.g., 918391812861) or a 10-digit Indian mobile number.',
+        message: tr.errShopWaInvalid,
       });
       return;
     }
     if (!/^\d{4,8}$/.test(cleanPin)) {
       setNewShopBanner({
         type: 'error',
-        message: 'Shopkeeper PIN must be 4 to 8 digits (numbers only).',
+        message: tr.errShopPinInvalid,
       });
       return;
     }
@@ -464,58 +548,104 @@ export function ShopkeeperScreen({
       items: [],
     };
 
-    const ok = onCreateShop(newShop);
-    if (!ok) return;
+    setCreatingShop(true);
+    try {
+      const ok = await onCreateShop(newShop, cleanPin);
+      if (!ok) return;
 
-    setNewShopName('');
-    setNewShopDistance('300');
-    setNewShopLandmark('');
-    setNewShopDelivery('');
-    setNewShopWhatsapp('');
-    setNewShopPin('');
-    setNewShopEmail('');
-    setNewShopBanner(null);
-    setShowAddShopForm(false);
+      setNewShopName('');
+      setNewShopDistance('300');
+      setNewShopLandmark('');
+      setNewShopDelivery('');
+      setNewShopWhatsapp('');
+      setNewShopPin('');
+      setNewShopEmail('');
+      setNewShopBanner(null);
+      setShowAddShopForm(false);
 
-    const visibilityNote =
-      newShop.distanceMeters <= MAX_RADIUS_METERS
-        ? 'Visible on Home screen (within 1 km).'
-        : 'Note: > 1000 m is hidden by the 1 km radius filter.';
-    setShopDetailsBanner({
-      type: 'success',
-      message: `Created & unlocked "${newShop.name}"! ${visibilityNote} Add your products below.`,
-    });
+      const visibilityNote =
+        newShop.distanceMeters <= MAX_RADIUS_METERS
+          ? lang === 'bn'
+            ? 'হোম স্ক্রিনে দেখা যাবে (১ কিমির মধ্যে)।'
+            : 'Visible on Home screen (within 1 km).'
+          : lang === 'bn'
+            ? 'নোট: ১০০০ মিটারের বেশি হওয়ায় ১ কিমি ফিল্টারে লুকানো থাকবে।'
+            : 'Note: > 1000 m is hidden by the 1 km radius filter.';
+      setShopDetailsBanner({
+        type: 'success',
+        message:
+          lang === 'bn'
+            ? `"${newShop.name}" Firestore-এ তৈরি ও আনলক হয়েছে! ${visibilityNote} নিচে পণ্য যোগ করুন।`
+            : `Created & unlocked "${newShop.name}" in Firestore! ${visibilityNote} Add your products below.`,
+      });
+    } finally {
+      setCreatingShop(false);
+    }
   }
 
-  function handlePinUnlock() {
+  async function handlePinUnlock() {
     if (!selectedShop) return;
     const entered = pinInput.trim();
     if (!entered) {
-      setPinError(`Please enter the PIN for ${selectedShop.name}.`);
+      setPinError(tr.errEnterPinFor(selectedShop.name));
       return;
     }
+
+    if (selectedShop.ownerUid) {
+      if (!currentUser) {
+        setPinError(tr.errSignInToUnlock(selectedShop.name));
+        return;
+      }
+      if (!isOwnerOrAdmin) {
+        setPinError(tr.ownerMismatchNote);
+        return;
+      }
+
+      setVerifyingPin(true);
+      try {
+        const valid = await verifyShopPinInFirestore(selectedShop.id, entered);
+        if (valid || (selectedShop.pin && entered === String(selectedShop.pin))) {
+          setPinError(null);
+          setPinInput('');
+          onUnlockShop(selectedShop.id);
+        } else {
+          setPinError(tr.errWrongPinFor(selectedShop.name));
+        }
+      } catch (err) {
+        setPinError(formatFirebaseErrorMessage(err, lang, 'read'));
+      } finally {
+        setVerifyingPin(false);
+      }
+      return;
+    }
+
     if (entered === String(selectedShop.pin)) {
       setPinError(null);
       setPinInput('');
       onUnlockShop(selectedShop.id);
     } else {
-      setPinError(
-        `Incorrect PIN for ${selectedShop.name}. Please check and try again.`
-      );
+      setPinError(tr.errWrongPinFor(selectedShop.name));
     }
   }
 
-  function handleSaveShopDetails() {
+  async function handleSaveShopDetails() {
     if (!selectedShop || !isUnlocked) return;
     const cleanName = editShopName.trim();
     const dist = Math.round(Number(editShopDistance));
     const normalizedWa = normalizeIndianWhatsApp(editShopWhatsapp);
     setEditShopWhatsapp(normalizedWa.slice(0, 12));
 
-    if (!cleanName || !Number.isFinite(dist) || dist <= 0) {
+    if (!cleanName) {
       setShopDetailsBanner({
         type: 'error',
-        message: 'Enter a valid Shop Name and Distance in meters (> 0).',
+        message: tr.errShopNameEmpty,
+      });
+      return;
+    }
+    if (!Number.isFinite(dist) || dist <= 0) {
+      setShopDetailsBanner({
+        type: 'error',
+        message: tr.errShopDistInvalid,
       });
       return;
     }
@@ -523,8 +653,7 @@ export function ShopkeeperScreen({
     if (!isValidIndian12DigitWhatsApp(normalizedWa)) {
       setShopDetailsBanner({
         type: 'error',
-        message:
-          'Invalid WhatsApp number. Enter 12 digits starting with 91 (e.g., 918391812861) or a 10-digit Indian mobile number.',
+        message: tr.errShopWaInvalid,
       });
       return;
     }
@@ -533,8 +662,7 @@ export function ShopkeeperScreen({
     if (newPinRaw !== '' && !/^\d{4,8}$/.test(newPinRaw)) {
       setShopDetailsBanner({
         type: 'error',
-        message:
-          'Invalid New PIN. Use 4 to 8 digits (numbers only), or leave blank to keep your current PIN.',
+        message: tr.errNewPinInvalid,
       });
       return;
     }
@@ -548,17 +676,24 @@ export function ShopkeeperScreen({
       deliveryInfo: editShopDelivery.trim() || 'Free delivery · 20 mins',
       whatsapp: normalizedWa,
       email: editShopEmail.trim(),
-      pin: newPinRaw !== '' ? newPinRaw : selectedShop.pin,
     };
 
-    if (onUpdateShop(updated)) {
-      setEditShopNewPin('');
-      setShopDetailsBanner({
-        type: 'success',
-        message: `Saved! ${updated.name} (${updated.distanceMeters}m) WhatsApp set to ${normalizedWa}${
-          newPinRaw ? ' & new PIN' : ''
-        } and synced for Checkout.`,
-      });
+    setSavingShopDetails(true);
+    try {
+      if (await onUpdateShopDetails(updated, newPinRaw || undefined)) {
+        setEditShopNewPin('');
+        setShopDetailsBanner({
+          type: 'success',
+          message:
+            lang === 'bn'
+              ? `সেভ হয়েছে! ${updated.name} (${updated.distanceMeters}m) WhatsApp: ${normalizedWa}`
+              : `Saved! ${updated.name} (${updated.distanceMeters}m) WhatsApp set to ${normalizedWa}${
+                  newPinRaw ? ' & new PIN' : ''
+                } and synced for Checkout.`,
+        });
+      }
+    } finally {
+      setSavingShopDetails(false);
     }
   }
 
@@ -577,7 +712,7 @@ export function ShopkeeperScreen({
     }
   }
 
-  function handleAddProduct() {
+  async function handleAddProduct() {
     if (!selectedShop || !isUnlocked) return;
     const cleanName = newItemName.trim();
     const cleanUnit = newItemUnit.trim();
@@ -586,13 +721,15 @@ export function ShopkeeperScreen({
     if (!cleanName || !cleanUnit || !Number.isFinite(numPrice) || numPrice <= 0) {
       setEditorBanner({
         type: 'error',
-        message: 'Please fill Product Name, Weight/Unit, and a valid Price (> 0).',
+        message: tr.errProductFieldsInvalid,
       });
       return;
     }
 
     const newItem: ProductItem = {
       id: `item_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      shopId: selectedShop.id,
+      ownerUid: selectedShop.ownerUid || currentUser?.uid,
       name: cleanName,
       unit: cleanUnit,
       price: Math.round(numPrice),
@@ -600,29 +737,32 @@ export function ShopkeeperScreen({
       inStock: newItemInStock,
     };
 
-    const updated: Shop = {
-      ...selectedShop,
-      items: [newItem, ...selectedShop.items],
-    };
-
-    if (onUpdateShop(updated)) {
-      setNewItemName('');
-      setNewItemUnit('');
-      setNewItemPrice('');
-      setNewItemImageData('');
-      setNewItemInStock(true);
-      if (newItemFileRef.current) newItemFileRef.current.value = '';
-      setEditorBanner({
-        type: 'success',
-        message: `Added "${newItem.name}" to ${selectedShop.name}!`,
-      });
+    setAddingProduct(true);
+    try {
+      if (await onAddProduct(selectedShop, newItem)) {
+        setNewItemName('');
+        setNewItemUnit('');
+        setNewItemPrice('');
+        setNewItemImageData('');
+        setNewItemInStock(true);
+        if (newItemFileRef.current) newItemFileRef.current.value = '';
+        setEditorBanner({
+          type: 'success',
+          message:
+            lang === 'bn'
+              ? `"${newItem.name}" ${selectedShop.name}-এ যোগ করা হয়েছে!`
+              : `Added "${newItem.name}" to ${selectedShop.name}!`,
+        });
+      }
+    } finally {
+      setAddingProduct(false);
     }
   }
 
   const visibleOrders = selectedShop
     ? showAllUnlockedOrders
-      ? orders.filter((o) => unlockedShops.includes(o.shopId))
-      : orders.filter((o) => o.shopId === selectedShop.id)
+      ? mergedOrders.filter((o) => unlockedShops.includes(o.shopId))
+      : mergedOrders.filter((o) => o.shopId === selectedShop.id)
     : [];
 
   return (
@@ -645,6 +785,87 @@ export function ShopkeeperScreen({
         </button>
       </div>
 
+      {/* Firebase Google Auth & Local Sync Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs">
+        {currentUser ? (
+          <>
+            <span className="font-semibold text-[#1b5e3a]">
+              {tr.signedInAs(currentUser.email || currentUser.uid)}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {localOnlyCount > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingLocal}
+                  onClick={async () => {
+                    setSyncingLocal(true);
+                    setSyncBanner(null);
+                    try {
+                      const res = await onSyncLocalShops();
+                      if (res.error) {
+                        setSyncBanner({ type: 'error', message: res.error });
+                      } else if (res.skippedNames.length > 0) {
+                        setSyncBanner({
+                          type: 'info',
+                          message: tr.syncLocalShopsPartial(
+                            res.synced,
+                            res.skippedNames.join(', ')
+                          ),
+                        });
+                      } else if (res.synced > 0) {
+                        setSyncBanner({
+                          type: 'success',
+                          message: tr.syncLocalShopsSuccess(res.synced),
+                        });
+                      }
+                    } finally {
+                      setSyncingLocal(false);
+                    }
+                  }}
+                  className="min-h-[36px] rounded-lg bg-[#1b5e3a] px-3 text-xs font-bold text-white hover:bg-[#14472c] disabled:opacity-60"
+                >
+                  {tr.syncLocalShopsBtn(localOnlyCount)}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onSignOutGoogle}
+                className="min-h-[36px] rounded-lg border border-stone-300 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+              >
+                {tr.signOutBtn}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="flex-1 min-w-[200px] text-stone-600">
+              {tr.cloudSyncNotice}
+            </span>
+            <button
+              type="button"
+              onClick={onSignInGoogle}
+              className="min-h-[38px] rounded-xl bg-[#14221b] px-4 text-xs font-bold text-white hover:bg-[#1e3328] whitespace-nowrap"
+            >
+              {tr.signInGoogleBtn}
+            </button>
+          </>
+        )}
+      </div>
+
+      {syncBanner && (
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+            syncBanner.type === 'success'
+              ? 'border-[#cce5cc] bg-[#eef7ee] text-[#1b5e3a]'
+              : syncBanner.type === 'error'
+                ? 'border-red-200 bg-red-50 text-red-700'
+                : 'border-amber-200 bg-amber-50 text-amber-800'
+          }`}
+        >
+          {syncBanner.message}
+        </div>
+      )}
+
       {/* Onboarding Banner when 0 shops exist */}
       {!hasShops && (
         <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-900">
@@ -658,6 +879,21 @@ export function ShopkeeperScreen({
           <h3 className="text-base font-bold text-stone-900">
             {tr.registerNewShop}
           </h3>
+
+          {!currentUser && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+              <span className="flex-1 min-w-[180px]">
+                {tr.signInRequiredToCreateShop}
+              </span>
+              <button
+                type="button"
+                onClick={onSignInGoogle}
+                className="min-h-[36px] rounded-lg bg-[#14221b] px-3.5 text-xs font-bold text-white hover:bg-[#1e3328] whitespace-nowrap"
+              >
+                {tr.signInGoogleBtn}
+              </button>
+            </div>
+          )}
 
           <div className="mt-3 space-y-3">
             <div>
@@ -850,8 +1086,9 @@ export function ShopkeeperScreen({
               )}
               <button
                 type="button"
+                disabled={creatingShop}
                 onClick={handleCreateShopSubmit}
-                className="min-h-[44px] rounded-xl bg-[#1b5e3a] px-5 text-xs font-bold text-white hover:bg-[#14472c]"
+                className="min-h-[44px] rounded-xl bg-[#1b5e3a] px-5 text-xs font-bold text-white hover:bg-[#14472c] disabled:opacity-60"
               >
                 {tr.createUnlockShop}
               </button>
@@ -906,6 +1143,11 @@ export function ShopkeeperScreen({
                 <span>
                   {isUnlocked ? tr.unlocked : tr.locked}: {selectedShop.name}
                 </span>
+                {!selectedShop.ownerUid && (
+                  <span className="ml-1 text-[11px] font-medium text-stone-500">
+                    ({tr.localOnlyBadge})
+                  </span>
+                )}
               </span>
               <span className="text-stone-500 tabular-nums">
                 {tr.shopsUnlockedCount(unlockedShops.length)}
@@ -923,6 +1165,18 @@ export function ShopkeeperScreen({
                 {tr.unlockHint(selectedShop.name)}
               </p>
 
+              {selectedShop.ownerUid && !currentUser && (
+                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
+                  {tr.cloudSyncNotice}
+                </div>
+              )}
+
+              {selectedShop.ownerUid && currentUser && !isOwnerOrAdmin && (
+                <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                  {tr.ownerMismatchNote}
+                </div>
+              )}
+
               <div className="mt-3 space-y-3">
                 <div>
                   <label
@@ -939,7 +1193,7 @@ export function ShopkeeperScreen({
                     value={pinInput}
                     onChange={(e) => setPinInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handlePinUnlock();
+                      if (e.key === 'Enter') void handlePinUnlock();
                     }}
                     placeholder={tr.enterPinPh}
                     className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#1b5e3a] focus:outline-none"
@@ -954,8 +1208,9 @@ export function ShopkeeperScreen({
 
                 <button
                   type="button"
+                  disabled={verifyingPin}
                   onClick={handlePinUnlock}
-                  className="min-h-[44px] w-full rounded-xl bg-[#14221b] px-4 text-sm font-bold text-white hover:bg-[#1e3328]"
+                  className="min-h-[44px] w-full rounded-xl bg-[#14221b] px-4 text-sm font-bold text-white hover:bg-[#1e3328] disabled:opacity-60"
                 >
                   {tr.unlockThisShop}
                 </button>
@@ -992,7 +1247,7 @@ export function ShopkeeperScreen({
                       onRequestConfirm({
                         message: tr.confirmClearAllShops,
                         danger: true,
-                        onConfirm: onClearAllShops,
+                        onConfirm: () => void onClearAllShops(),
                       })
                     }
                     className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-800 hover:bg-stone-50"
@@ -1189,7 +1444,7 @@ export function ShopkeeperScreen({
                         onRequestConfirm({
                           message: tr.confirmDeleteShop(selectedShop.name),
                           danger: true,
-                          onConfirm: () => onDeleteShop(selectedShop.id),
+                          onConfirm: () => void onDeleteShop(selectedShop.id),
                         })
                       }
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-4 text-xs font-bold text-red-700 hover:bg-red-100"
@@ -1200,8 +1455,9 @@ export function ShopkeeperScreen({
 
                     <button
                       type="button"
+                      disabled={savingShopDetails}
                       onClick={handleSaveShopDetails}
-                      className="min-h-[44px] rounded-xl bg-[#14221b] px-5 text-xs font-bold text-white hover:bg-[#1e3328]"
+                      className="min-h-[44px] rounded-xl bg-[#14221b] px-5 text-xs font-bold text-white hover:bg-[#1e3328] disabled:opacity-60"
                     >
                       {tr.saveShopDetailsBtn}
                     </button>
@@ -1355,8 +1611,9 @@ export function ShopkeeperScreen({
 
                   <button
                     type="button"
+                    disabled={addingProduct}
                     onClick={handleAddProduct}
-                    className="min-h-[44px] w-full rounded-xl bg-[#ffd814] px-4 text-sm font-bold text-stone-900 hover:bg-[#f2ca00]"
+                    className="min-h-[44px] w-full rounded-xl bg-[#ffd814] px-4 text-sm font-bold text-stone-900 hover:bg-[#f2ca00] disabled:opacity-60"
                   >
                     {tr.addProductBtn}
                   </button>
@@ -1401,17 +1658,14 @@ export function ShopkeeperScreen({
                         onImageReady={(msg) =>
                           setEditorBanner({ type: 'info', message: msg })
                         }
-                        onSaveItem={(updatedItem) => {
-                          const updatedShop: Shop = {
-                            ...selectedShop,
-                            items: selectedShop.items.map((i) =>
-                              i.id === updatedItem.id ? updatedItem : i
-                            ),
-                          };
-                          if (onUpdateShop(updatedShop)) {
+                        onSaveItem={async (updatedItem) => {
+                          if (await onUpdateProduct(selectedShop, updatedItem)) {
                             setEditorBanner({
                               type: 'success',
-                              message: `Saved "${updatedItem.name}" to localStorage.`,
+                              message:
+                                lang === 'bn'
+                                  ? `"${updatedItem.name}" সেভ হয়েছে।`
+                                  : `Saved "${updatedItem.name}".`,
                             });
                           }
                         }}
@@ -1422,18 +1676,18 @@ export function ShopkeeperScreen({
                               selectedShop.name
                             ),
                             danger: true,
-                            onConfirm: () => {
-                              const updatedShop: Shop = {
-                                ...selectedShop,
-                                items: selectedShop.items.filter(
-                                  (i) => i.id !== target.id
-                                ),
-                              };
-                              onUpdateShop(updatedShop);
-                              setEditorBanner({
-                                type: 'info',
-                                message: `Deleted "${target.name}".`,
-                              });
+                            onConfirm: async () => {
+                              if (
+                                await onDeleteProduct(selectedShop, target.id)
+                              ) {
+                                setEditorBanner({
+                                  type: 'info',
+                                  message:
+                                    lang === 'bn'
+                                      ? `"${target.name}" মুছে ফেলা হয়েছে।`
+                                      : `Deleted "${target.name}".`,
+                                });
+                              }
                             },
                           })
                         }
@@ -1469,7 +1723,24 @@ export function ShopkeeperScreen({
                         onRequestConfirm({
                           message: tr.confirmClearHistory,
                           danger: true,
-                          onConfirm: () => {
+                          onConfirm: async () => {
+                            const toDeleteRemote = visibleOrders.filter(
+                              (o) => o.syncedToFirestore
+                            );
+                            for (const ro of toDeleteRemote) {
+                              try {
+                                await deleteOrderInFirestore(ro.orderId);
+                              } catch (err) {
+                                setHistoryBanner({
+                                  type: 'error',
+                                  message: formatFirebaseErrorMessage(
+                                    err,
+                                    lang,
+                                    'delete'
+                                  ),
+                                });
+                              }
+                            }
                             const all = loadOrders();
                             const remaining = showAllUnlockedOrders
                               ? all.filter(
@@ -1477,7 +1748,7 @@ export function ShopkeeperScreen({
                                 )
                               : all.filter((o) => o.shopId !== selectedShop.id);
                             saveOrders(remaining);
-                            setOrders(remaining);
+                            setLocalOrders(remaining);
                             setHistoryBanner({
                               type: 'info',
                               message: tr.historyCleared,
@@ -1627,8 +1898,7 @@ export function ShopkeeperScreen({
                                   ) {
                                     setHistoryBanner({
                                       type: 'error',
-                                      message:
-                                        'Cannot open WhatsApp: this shop has no valid 12-digit WhatsApp number.',
+                                      message: tr.errNoValidWa,
                                     });
                                     return;
                                   }
@@ -1649,12 +1919,28 @@ export function ShopkeeperScreen({
                                   onRequestConfirm({
                                     message: tr.confirmDeleteOrder,
                                     danger: true,
-                                    onConfirm: () => {
+                                    onConfirm: async () => {
+                                      if (order.syncedToFirestore) {
+                                        try {
+                                          await deleteOrderInFirestore(
+                                            order.orderId
+                                          );
+                                        } catch (err) {
+                                          setHistoryBanner({
+                                            type: 'error',
+                                            message: formatFirebaseErrorMessage(
+                                              err,
+                                              lang,
+                                              'delete'
+                                            ),
+                                          });
+                                        }
+                                      }
                                       const remaining = loadOrders().filter(
                                         (o) => o.orderId !== order.orderId
                                       );
                                       saveOrders(remaining);
-                                      setOrders(remaining);
+                                      setLocalOrders(remaining);
                                     },
                                   })
                                 }

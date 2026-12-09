@@ -133,7 +133,7 @@ export function HomeScreen({
                     {metaParts.join(' · ')}
                   </p>
                   <p className="mt-1.5 text-xs font-medium text-[#1b5e3a] tabular-nums">
-                    {tr.productsCount(shop.items.length)}
+                    {tr.productsCount(shop.items.length || shop.itemCount || 0)}
                   </p>
                 </div>
 

@@ -8,6 +8,8 @@ export type ShopCategory = Exclude<Category, 'All'>;
 
 export interface ProductItem {
   id: string;
+  shopId?: string;
+  ownerUid?: string;
   name: string;
   unit: string;
   price: number;
@@ -24,7 +26,10 @@ export interface Shop {
   deliveryInfo?: string;
   whatsapp: string;
   email?: string;
-  pin: string;
+  pin?: string;
+  ownerUid?: string;
+  itemCount?: number;
+  source?: 'firestore' | 'local';
   items: ProductItem[];
 }
 
@@ -57,6 +62,8 @@ export interface OrderRecord {
   channel: OrderChannel;
   shopId: string;
   shopName: string;
+  shopOwnerUid?: string;
+  customerUid?: string;
   customerName: string;
   customerPhone: string;
   customerLandmark: string;
@@ -66,4 +73,5 @@ export interface OrderRecord {
   total: number;
   totalDisplay: string;
   fullSlip: string;
+  syncedToFirestore?: boolean;
 }
