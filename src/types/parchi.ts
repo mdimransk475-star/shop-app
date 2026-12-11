@@ -85,9 +85,14 @@ export interface ServiceArea {
   id: string;
   districtId: string;
   districtName: string;
+  blockName?: string;
+  blockNameBn?: string;
+  areaType?: 'village' | 'town' | 'area';
   name: string;
   nameBn?: string;
   pincode?: string;
+  lat?: number;
+  lng?: number;
   enabled: boolean;
   sortOrder: number;
   updatedAt?: string;
@@ -107,14 +112,23 @@ export interface Shop {
   distanceMeters: number;
   districtId?: string;
   districtName?: string;
+  blockName?: string;
   areaId?: string;
   areaName?: string;
+  villageName?: string;
+  lat?: number;
+  lng?: number;
   landmark?: string;
   deliveryInfo?: string;
   whatsapp: string;
   email?: string;
   pin?: string;
+  pinHash?: string;
+  pinSalt?: string;
   ownerUid?: string;
+  ownerEmail?: string;
+  createdByUid?: string;
+  draftOwnerUid?: string;
   itemCount?: number;
   isOpen?: boolean;
   isFeatured?: boolean;
@@ -127,10 +141,26 @@ export interface Shop {
   items: ProductItem[];
 }
 
+export interface OwnershipTransfer {
+  shopId: string;
+  shopName: string;
+  fromUid: string;
+  fromEmail: string;
+  toEmail: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface CartLine extends ProductItem {
   qty: number;
   subtotal: number;
 }
+
+export type CartByShop = Record<string, Record<string, number>>;
+export type ParchiByShop = Record<string, string>;
 
 export interface CustomerDetails {
   name: string;
@@ -148,10 +178,11 @@ export interface OrderLineItem {
   subtotal: number;
 }
 
-export type OrderChannel = 'whatsapp' | 'copy' | 'email';
+export type OrderChannel = 'app' | 'whatsapp' | 'copy' | 'email';
 
 export interface OrderRecord {
   orderId: string;
+  parentOrderId?: string;
   timestamp: string;
   channel: OrderChannel;
   shopId: string;
@@ -164,12 +195,51 @@ export interface OrderRecord {
   customerEmail: string;
   items: OrderLineItem[];
   customParchi: string;
+  discountTotal?: number;
+  appliedOfferIds?: string[];
   total: number;
   totalDisplay: string;
   fullSlip: string;
   status?: OrderStatus;
+  cancelledBy?: 'customer' | 'shopkeeper' | 'admin' | '';
+  cancellationReason?: string;
   statusUpdatedAt?: string;
   syncedToFirestore?: boolean;
+}
+
+export interface OrderGroupSubOrderSummary {
+  orderId: string;
+  shopId: string;
+  shopName: string;
+  whatsapp?: string;
+  itemCount: number;
+  subtotal: number;
+  discountTotal: number;
+  total: number;
+  totalDisplay: string;
+  customParchi?: string;
+  items: OrderLineItem[];
+  fullSlip: string;
+}
+
+export interface OrderGroupRecord {
+  groupId: string;
+  timestamp: string;
+  customerUid: string;
+  customerName: string;
+  customerPhone: string;
+  customerLandmark: string;
+  customerEmail: string;
+  orderMode: OrderMode;
+  shopIds: string[];
+  shopNames: string[];
+  subOrderIds: string[];
+  subOrders: OrderGroupSubOrderSummary[];
+  totalItemsCount: number;
+  subtotal: number;
+  discountTotal: number;
+  grandTotal: number;
+  totalDisplay: string;
 }
 
 export interface AppUserProfile {
@@ -367,6 +437,87 @@ export interface HomepageConfig {
   updatedByEmail?: string;
 }
 
+// ===== VERIFIED RATINGS, TIMED OFFERS, FAVORITES & NOTIFICATIONS =====
+
+export type ReviewTargetType = 'shop' | 'product';
+
+export interface Review {
+  id: string;
+  targetType: ReviewTargetType;
+  targetId: string;
+  shopId: string;
+  productId?: string;
+  orderId: string;
+  customerUid: string;
+  customerName: string;
+  rating: number;
+  comment: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type OfferDiscountType = 'percent' | 'flat';
+export type OfferScopeType = 'shop' | 'product';
+
+export interface Offer {
+  id: string;
+  shopId: string;
+  shopName: string;
+  shopOwnerUid: string;
+  scopeType: OfferScopeType;
+  productId?: string;
+  productName?: string;
+  title: string;
+  titleBn?: string;
+  description?: string;
+  descriptionBn?: string;
+  badgeText?: string;
+  discountType: OfferDiscountType;
+  discountValue: number;
+  maxDiscountAmount?: number;
+  minOrderAmount?: number;
+  startsAt: string;
+  endsAt: string;
+  enabled: boolean;
+  imageUrl?: string;
+  imageStoragePath?: string;
+  createdByUid: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type FavoriteTargetType = 'shop' | 'product';
+
+export interface FavoriteItem {
+  id: string;
+  userId: string;
+  targetType: FavoriteTargetType;
+  shopId: string;
+  productId?: string;
+  title: string;
+  subtitle?: string;
+  imageUrl?: string;
+  createdAt?: string;
+}
+
+export type NotificationCategory = 'order' | 'ride' | 'offer' | 'system';
+
+export interface AppNotification {
+  id: string;
+  userId: string;
+  actorUid: string;
+  category: NotificationCategory;
+  title: string;
+  titleBn?: string;
+  message: string;
+  messageBn?: string;
+  targetScreen?: Screen;
+  targetEntityId?: string;
+  isRead: boolean;
+  readAt?: string;
+  createdAt?: string;
+}
+
 // ===== RIDE & TRANSPORT BOOKING SYSTEM (Strictly Separate from Shopping) =====
 
 export type RideBookingStatus =
@@ -435,6 +586,7 @@ export interface DriverVehicle {
   id: string;
   driverUid: string;
   driverDisplayName: string;
+  driverPhone?: string;
   driverPhotoUrl?: string;
   vehicleType: string;
   modelName: string;
@@ -442,6 +594,11 @@ export interface DriverVehicle {
   seats: number;
   photoUrl?: string;
   photoStoragePath?: string;
+  customBaseFare?: number;
+  customPerKmRate?: number;
+  customMinimumFare?: number;
+  extraChargeAmount?: number;
+  extraChargeLabel?: string;
   isAvailable: boolean;
   approvalStatus: DriverApprovalStatus;
   rejectionReason?: string;
@@ -487,5 +644,3 @@ export interface RideBooking {
   createdAt?: string;
   updatedAt?: string;
 }
-
-

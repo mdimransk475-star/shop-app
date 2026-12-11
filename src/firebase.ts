@@ -1,10 +1,16 @@
 import { initializeApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   User,
+  UserCredential,
 } from 'firebase/auth';
 import { doc, getDoc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
@@ -23,6 +29,7 @@ export const storage = getStorage(
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const APP_ADMIN_EMAIL = 'mdimransk475@gmail.com';
 
 export function isPrimaryAdminUser(user: User | null): boolean {
@@ -149,6 +156,17 @@ export function isStorageBucketMissingError(error: unknown): boolean {
   );
 }
 
+export function isEmailPasswordDisabledError(error: unknown): boolean {
+  const lower = extractRawErrorText(error).toLowerCase();
+  return (
+    lower.includes('operation-not-allowed') ||
+    lower.includes('operation_not_allowed') ||
+    lower.includes('password_login_disabled') ||
+    lower.includes('admin-only-operation') ||
+    lower.includes('admin_only_operation')
+  );
+}
+
 export function formatFirebaseErrorMessage(
   error: unknown,
   lang: Language,
@@ -170,18 +188,72 @@ export function formatFirebaseErrorMessage(
   }
   if (lower.includes('unauthorized-domain')) {
     return lang === 'bn'
-      ? 'এই ডোমেইনটি Firebase Authentication-এ অনুমোদিত নয়। Firebase Console > Authentication > Settings > Authorized domains-এ ডোমেইনটি যোগ করুন।'
-      : 'This domain is not authorized for Firebase Auth. Add it in Firebase Console > Authentication > Settings > Authorized domains.';
+      ? `এই ডোমেইনটি Firebase প্রজেক্ট "${FIREBASE_PROJECT_ID}"-এ অনুমোদিত নয়। Firebase Console > Authentication > Settings > Authorized domains-এ ডোমেইনটি যোগ করুন।`
+      : `This domain is not authorized for Firebase project "${FIREBASE_PROJECT_ID}". Add it under Firebase Console > Authentication > Settings > Authorized domains.`;
   }
-  if (lower.includes('operation-not-allowed')) {
+  if (lower.includes('admin-only-operation') || lower.includes('admin_only_operation')) {
     return lang === 'bn'
-      ? 'Firebase Console-এ Google সাইন-ইন সক্রিয় করা নেই। Authentication > Sign-in method থেকে Google চালু করুন।'
-      : 'Google sign-in is not enabled in Firebase Console. Enable Google under Authentication > Sign-in method.';
+      ? `Firebase প্রজেক্ট "${FIREBASE_PROJECT_ID}"-এ নতুন অ্যাকাউন্ট তৈরি অ্যাডমিন দ্বারা সীমাবদ্ধ করা আছে। Authentication > Settings > User actions থেকে নতুন সাইন-আপ চালু করুন বা Google দিয়ে সাইন ইন করুন।`
+      : `New user sign-up is restricted by Firebase project "${FIREBASE_PROJECT_ID}". Enable user sign-ups under Authentication > Settings > User actions or sign in with Google.`;
+  }
+  if (
+    lower.includes('operation-not-allowed') ||
+    lower.includes('operation_not_allowed') ||
+    lower.includes('password_login_disabled')
+  ) {
+    return lang === 'bn'
+      ? `সক্রিয় Firebase প্রজেক্ট "${FIREBASE_PROJECT_ID}"-এ Email/Password সাইন-ইন এখনও চালু (Save) করা হয়নি। Firebase Console-এ "${FIREBASE_PROJECT_ID}" প্রজেক্টটি নির্বাচন করে Authentication > Sign-in method > Email/Password চালু করে Save করুন।`
+      : `Email/Password sign-in is disabled on the connected Firebase project "${FIREBASE_PROJECT_ID}". Make sure you selected project "${FIREBASE_PROJECT_ID}" in Firebase Console > Authentication > Sign-in method, enabled Email/Password, and clicked Save.`;
+  }
+  if (lower.includes('user-disabled')) {
+    return lang === 'bn'
+      ? 'এই অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'
+      : 'This account has been disabled. Please contact support.';
+  }
+  if (lower.includes('invalid-credential') || lower.includes('wrong-password')) {
+    return lang === 'bn'
+      ? 'ইমেল বা পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে আবার যাচাই করুন।'
+      : 'Incorrect email or password. Please check and try again.';
+  }
+  if (lower.includes('user-not-found') || lower.includes('email_not_found')) {
+    return lang === 'bn'
+      ? 'এই ইমেলে কোনো অ্যাকাউন্ট পাওয়া যায়নি। প্রথমে সাইন আপ করুন।'
+      : 'No account found with this email. Please sign up first.';
+  }
+  if (lower.includes('email-already-in-use') || lower.includes('email-already-exists')) {
+    return lang === 'bn'
+      ? 'এই ইমেল দিয়ে ইতিমধ্যে একটি অ্যাকাউন্ট তৈরি করা আছে। অনুগ্রহ করে সাইন ইন করুন।'
+      : 'An account already exists with this email. Please sign in instead.';
+  }
+  if (lower.includes('weak-password')) {
+    return lang === 'bn'
+      ? 'পাসওয়ার্ড অন্তত ৬ অক্ষরের হতে হবে।'
+      : 'Password must be at least 6 characters long.';
+  }
+  if (lower.includes('missing-password')) {
+    return lang === 'bn'
+      ? 'অনুগ্রহ করে পাসওয়ার্ড লিখুন।'
+      : 'Please enter your password.';
+  }
+  if (
+    lower.includes('invalid-email') ||
+    lower.includes('invalid_email') ||
+    lower.includes('missing-email') ||
+    lower.includes('missing_email')
+  ) {
+    return lang === 'bn'
+      ? 'অনুগ্রহ করে একটি সঠিক নিবন্ধিত ইমেল ঠিকানা লিখুন।'
+      : 'Please enter a valid registered email address.';
+  }
+  if (lower.includes('too-many-requests')) {
+    return lang === 'bn'
+      ? 'অনেকবার ভুল চেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+      : 'Too many attempts. Please wait a moment and try again.';
   }
   if (lower.includes('network-request-failed')) {
     return lang === 'bn'
       ? 'ইন্টারনেট সংযোগ ব্যর্থ হয়েছে। নেটওয়ার্ক পরীক্ষা করে আবার চেষ্টা করুন।'
-      : 'Network error during sign-in. Please check your internet connection.';
+      : 'Network error during authentication. Please check your internet connection.';
   }
 
   // Firebase Storage errors
@@ -192,13 +264,13 @@ export function formatFirebaseErrorMessage(
   }
   if (lower.includes('storage/unauthenticated')) {
     return lang === 'bn'
-      ? 'ছবি আপলোড করতে Google অ্যাকাউন্ট দিয়ে সাইন ইন করুন।'
-      : 'Please sign in with your verified Google account to upload images.';
+      ? 'ছবি আপলোড করতে আপনার অ্যাকাউন্ট দিয়ে সাইন ইন করুন।'
+      : 'Please sign in with your verified account to upload images.';
   }
   if (lower.includes('storage/unauthorized')) {
     return lang === 'bn'
-      ? 'ছবি আপলোডের অনুমতি নেই (Storage Unauthorized)। আপনার Google অ্যাকাউন্ট দিয়ে সাইন ইন করেছেন কিনা এবং Firebase Storage Rules কনফিগার করা আছে কিনা দেখুন।'
-      : 'Storage permission denied. Make sure you are signed in with the shop owner Google account and storage.rules is published.';
+      ? 'ছবি আপলোডের অনুমতি নেই (Storage Unauthorized)। আপনার মালিক অ্যাকাউন্ট দিয়ে সাইন ইন করেছেন কিনা এবং Firebase Storage Rules কনফিগার করা আছে কিনা দেখুন।'
+      : 'Storage permission denied. Make sure you are signed in with the shop owner account and storage.rules is published.';
   }
   if (lower.includes('storage/canceled')) {
     return lang === 'bn'
@@ -222,8 +294,8 @@ export function formatFirebaseErrorMessage(
     lower.includes('missing or insufficient permissions')
   ) {
     return lang === 'bn'
-      ? 'অনুমতি নেই (Permission Denied): আপনি কেবল আপনার নিজের নিবন্ধিত দোকান ও পণ্যে পরিবর্তন করতে পারবেন। সঠিক Google অ্যাকাউন্ট দিয়ে সাইন ইন করেছেন কিনা দেখুন।'
-      : 'Permission denied: you can only modify your own shops and products with a verified Google account.';
+      ? 'অনুমতি নেই (Permission Denied): আপনি কেবল আপনার নিজের যাচাইকৃত দোকান ও তথ্যে পরিবর্তন করতে পারবেন। সঠিক যাচাইকৃত অ্যাকাউন্ট দিয়ে সাইন ইন করেছেন কিনা দেখুন।'
+      : 'Permission denied: make sure you are signed in with the verified owner account that has permission for this action.';
   }
   if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
     return lang === 'bn'
@@ -243,8 +315,8 @@ export function formatFirebaseErrorMessage(
 
   if (fallbackContext === 'auth') {
     return lang === 'bn'
-      ? `Google সাইন-ইন ব্যর্থ হয়েছে: ${msg}`
-      : `Google sign-in failed: ${msg}`;
+      ? `অথেনটিকেশন ব্যর্থ হয়েছে: ${msg}`
+      : `Authentication failed: ${msg}`;
   }
   if (fallbackContext === 'read') {
     return lang === 'bn'
@@ -288,6 +360,64 @@ void testConnection();
 
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function signInWithEmail(email: string, password: string) {
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export interface EmailSignUpResult {
+  credential: UserCredential;
+  displayName: string;
+  verificationEmailSent: boolean;
+  verificationErrorCode?: string;
+}
+
+export async function signUpWithEmail(
+  email: string,
+  password: string,
+  displayName: string
+): Promise<EmailSignUpResult> {
+  const cleanEmail = email.trim();
+  const cleanName = displayName.trim().slice(0, 120);
+  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName });
+    try {
+      await cred.user.reload();
+      await cred.user.getIdToken(true);
+    } catch {
+      // ignore non-fatal profile reload error
+    }
+  }
+
+  let verificationEmailSent = false;
+  let verificationErrorCode: string | undefined;
+  try {
+    await sendEmailVerification(cred.user);
+    verificationEmailSent = true;
+  } catch (err) {
+    verificationErrorCode =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : 'unknown';
+  }
+
+  return {
+    credential: cred,
+    displayName: cred.user.displayName || cleanName,
+    verificationEmailSent,
+    verificationErrorCode,
+  };
+}
+
+export async function resendVerificationEmail(user: User) {
+  return sendEmailVerification(user);
+}
+
+export async function sendPasswordResetForEmail(email: string) {
+  return sendPasswordResetEmail(auth, email.trim());
 }
 
 export async function signOutGoogle() {

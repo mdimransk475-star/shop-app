@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   onSnapshot,
   query,
@@ -72,6 +73,67 @@ export function calculateEstimatedFare(
     finalFare > raw ? ` (Min ₹${category.minimumFare})` : ''
   }`;
   return { estimatedFare: finalFare, fareSummary };
+}
+
+export function calculateDriverVehicleFare(
+  distanceKm: number,
+  category: Pick<VehicleCategory, 'baseFare' | 'perKmRate' | 'minimumFare'>,
+  vehicle?: Pick<
+    DriverVehicle,
+    | 'customBaseFare'
+    | 'customPerKmRate'
+    | 'customMinimumFare'
+    | 'extraChargeAmount'
+    | 'extraChargeLabel'
+  > | null
+): {
+  estimatedFare: number;
+  fareSummary: string;
+  baseFareUsed: number;
+  perKmRateUsed: number;
+  minimumFareUsed: number;
+  extraChargeAmount: number;
+  extraChargeLabel: string;
+  usesCustomPricing: boolean;
+} {
+  const safeKm = Math.max(0.5, Math.round(distanceKm * 10) / 10);
+  const hasCustomBase = typeof vehicle?.customBaseFare === 'number' && vehicle.customBaseFare >= 0;
+  const hasCustomRate = typeof vehicle?.customPerKmRate === 'number' && vehicle.customPerKmRate >= 0;
+  const hasCustomMin = typeof vehicle?.customMinimumFare === 'number' && vehicle.customMinimumFare >= 0;
+  const extraChargeAmount =
+    typeof vehicle?.extraChargeAmount === 'number' && vehicle.extraChargeAmount > 0
+      ? Math.round(vehicle.extraChargeAmount)
+      : 0;
+  const extraChargeLabel = String(vehicle?.extraChargeLabel || '').trim();
+
+  const baseFareUsed = hasCustomBase ? Math.round(vehicle!.customBaseFare!) : Math.round(category.baseFare);
+  const perKmRateUsed = hasCustomRate ? Math.round(vehicle!.customPerKmRate!) : Math.round(category.perKmRate);
+  const minimumFareUsed = hasCustomMin ? Math.round(vehicle!.customMinimumFare!) : Math.round(category.minimumFare || 0);
+
+  const rawSubtotal = Math.round(baseFareUsed + safeKm * perKmRateUsed);
+  const baseWithMin = Math.max(minimumFareUsed, rawSubtotal);
+  const estimatedFare = Math.round(baseWithMin + extraChargeAmount);
+  const usesCustomPricing =
+    hasCustomBase || hasCustomRate || hasCustomMin || extraChargeAmount > 0;
+
+  let fareSummary = `₹${baseFareUsed} base + ${safeKm} km × ₹${perKmRateUsed}/km`;
+  if (baseWithMin > rawSubtotal) {
+    fareSummary += ` (Min ₹${minimumFareUsed})`;
+  }
+  if (extraChargeAmount > 0) {
+    fareSummary += ` + ₹${extraChargeAmount}${extraChargeLabel ? ` (${extraChargeLabel})` : ' extra'}`;
+  }
+
+  return {
+    estimatedFare,
+    fareSummary,
+    baseFareUsed,
+    perKmRateUsed,
+    minimumFareUsed,
+    extraChargeAmount,
+    extraChargeLabel,
+    usesCustomPricing,
+  };
 }
 
 export function computeHaversineKm(
@@ -402,6 +464,7 @@ function mapDocToVehicle(id: string, d: Record<string, unknown>): DriverVehicle 
     id: String(d.id || id),
     driverUid: String(d.driverUid || ''),
     driverDisplayName: String(d.driverDisplayName || ''),
+    driverPhone: d.driverPhone ? String(d.driverPhone) : undefined,
     driverPhotoUrl: String(d.driverPhotoUrl || ''),
     vehicleType: String(d.vehicleType || 'toto'),
     modelName: String(d.modelName || ''),
@@ -409,6 +472,23 @@ function mapDocToVehicle(id: string, d: Record<string, unknown>): DriverVehicle 
     seats: Number(d.seats || 4),
     photoUrl: String(d.photoUrl || ''),
     photoStoragePath: String(d.photoStoragePath || ''),
+    customBaseFare:
+      typeof d.customBaseFare === 'number' && d.customBaseFare >= 0
+        ? d.customBaseFare
+        : undefined,
+    customPerKmRate:
+      typeof d.customPerKmRate === 'number' && d.customPerKmRate >= 0
+        ? d.customPerKmRate
+        : undefined,
+    customMinimumFare:
+      typeof d.customMinimumFare === 'number' && d.customMinimumFare >= 0
+        ? d.customMinimumFare
+        : undefined,
+    extraChargeAmount:
+      typeof d.extraChargeAmount === 'number' && d.extraChargeAmount > 0
+        ? d.extraChargeAmount
+        : undefined,
+    extraChargeLabel: d.extraChargeLabel ? String(d.extraChargeLabel) : undefined,
     isAvailable: Boolean(d.isAvailable),
     approvalStatus: normalizeApproval(d.approvalStatus),
     rejectionReason: String(d.rejectionReason || ''),
@@ -430,7 +510,14 @@ export function subscribeApprovedOnlineVehicles(
     (snap) => {
       const list = snap.docs
         .map((d) => mapDocToVehicle(d.id, d.data() as Record<string, unknown>))
-        .filter((v) => v.isAvailable);
+        .sort((a, b) => {
+          if (a.isAvailable !== b.isAvailable) {
+            return a.isAvailable ? -1 : 1;
+          }
+          return (b.updatedAt || b.createdAt || '').localeCompare(
+            a.updatedAt || a.createdAt || ''
+          );
+        });
       onUpdate(list);
     },
     (err) => {
@@ -490,10 +577,39 @@ export async function saveDriverVehicleInFirestore(
     vehicle.id || `veh_${vehicle.driverUid}_${Date.now().toString(36)}`
   );
   const ref = doc(db, 'vehicles', cleanId);
+  const cleanPhone = String(vehicle.driverPhone || '').replace(/\D/g, '').slice(-10);
+  const optionalPricing: Record<string, unknown> = {};
+  if (typeof vehicle.customBaseFare === 'number' && Number.isFinite(vehicle.customBaseFare) && vehicle.customBaseFare >= 0) {
+    optionalPricing.customBaseFare = Math.min(50000, Math.round(vehicle.customBaseFare));
+  } else if (isExisting) {
+    optionalPricing.customBaseFare = deleteField();
+  }
+  if (typeof vehicle.customPerKmRate === 'number' && Number.isFinite(vehicle.customPerKmRate) && vehicle.customPerKmRate >= 0) {
+    optionalPricing.customPerKmRate = Math.min(5000, Math.round(vehicle.customPerKmRate));
+  } else if (isExisting) {
+    optionalPricing.customPerKmRate = deleteField();
+  }
+  if (typeof vehicle.customMinimumFare === 'number' && Number.isFinite(vehicle.customMinimumFare) && vehicle.customMinimumFare >= 0) {
+    optionalPricing.customMinimumFare = Math.min(50000, Math.round(vehicle.customMinimumFare));
+  } else if (isExisting) {
+    optionalPricing.customMinimumFare = deleteField();
+  }
+  if (typeof vehicle.extraChargeAmount === 'number' && Number.isFinite(vehicle.extraChargeAmount) && vehicle.extraChargeAmount > 0) {
+    optionalPricing.extraChargeAmount = Math.min(20000, Math.round(vehicle.extraChargeAmount));
+  } else if (isExisting) {
+    optionalPricing.extraChargeAmount = deleteField();
+  }
+  if (vehicle.extraChargeLabel !== undefined && String(vehicle.extraChargeLabel).trim()) {
+    optionalPricing.extraChargeLabel = String(vehicle.extraChargeLabel).trim().slice(0, 80);
+  } else if (isExisting) {
+    optionalPricing.extraChargeLabel = deleteField();
+  }
+
   try {
     if (isExisting) {
       await updateDoc(ref, {
         driverDisplayName: String(vehicle.driverDisplayName || '').trim().slice(0, 120),
+        ...(cleanPhone ? { driverPhone: cleanPhone } : {}),
         driverPhotoUrl: String(vehicle.driverPhotoUrl || '').slice(0, MAX_IMAGE_LEN),
         vehicleType: String(vehicle.vehicleType || 'toto').slice(0, 64),
         modelName: String(vehicle.modelName || '').trim().slice(0, 100),
@@ -501,6 +617,7 @@ export async function saveDriverVehicleInFirestore(
         seats: Math.max(1, Math.min(25, Math.round(Number(vehicle.seats || 4)))),
         photoUrl: String(vehicle.photoUrl || '').slice(0, MAX_IMAGE_LEN),
         photoStoragePath: String(vehicle.photoStoragePath || '').slice(0, 300),
+        ...optionalPricing,
         ...(resubmitAsPending
           ? {
               approvalStatus: 'pending',
@@ -515,6 +632,7 @@ export async function saveDriverVehicleInFirestore(
         id: cleanId,
         driverUid: sanitizeId(vehicle.driverUid),
         driverDisplayName: String(vehicle.driverDisplayName || '').trim().slice(0, 120),
+        ...(cleanPhone ? { driverPhone: cleanPhone } : {}),
         driverPhotoUrl: String(vehicle.driverPhotoUrl || '').slice(0, MAX_IMAGE_LEN),
         vehicleType: String(vehicle.vehicleType || 'toto').slice(0, 64),
         modelName: String(vehicle.modelName || '').trim().slice(0, 100),
@@ -522,6 +640,7 @@ export async function saveDriverVehicleInFirestore(
         seats: Math.max(1, Math.min(25, Math.round(Number(vehicle.seats || 4)))),
         photoUrl: String(vehicle.photoUrl || '').slice(0, MAX_IMAGE_LEN),
         photoStoragePath: String(vehicle.photoStoragePath || '').slice(0, 300),
+        ...optionalPricing,
         isAvailable: Boolean(vehicle.isAvailable),
         approvalStatus: 'pending',
         rejectionReason: '',

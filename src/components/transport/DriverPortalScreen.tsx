@@ -25,8 +25,10 @@ import {
   uploadTransportAssetToStorage,
   validateProductImageFile,
 } from '../../services/storageService';
+import { sendInAppNotificationSafe } from '../../services/marketplaceExtrasService';
 import {
   acceptRideRequestByDriver,
+  calculateDriverVehicleFare,
   saveDriverVehicleInFirestore,
   subscribeDriverAssignedRides,
   subscribeDriverOwnVehicles,
@@ -50,6 +52,7 @@ interface DriverPortalScreenProps {
   currentUser: User | null;
   vehicleCategories: VehicleCategory[];
   onSignInGoogle: () => Promise<void>;
+  onOpenProfile?: () => void;
   onRequestConfirm: (opts: {
     message: string;
     danger?: boolean;
@@ -64,6 +67,7 @@ export function DriverPortalScreen({
   currentUser,
   vehicleCategories,
   onSignInGoogle,
+  onOpenProfile,
   onRequestConfirm,
 }: DriverPortalScreenProps) {
   const tr = getTranslator(lang);
@@ -89,6 +93,12 @@ export function DriverPortalScreen({
   const [seats, setSeats] = useState(4);
   const [vehiclePhotoUrl, setVehiclePhotoUrl] = useState('');
   const [vehiclePhotoPath, setVehiclePhotoPath] = useState('');
+  // Optional driver fare overrides & extra charges
+  const [customBaseFareInput, setCustomBaseFareInput] = useState('');
+  const [customPerKmInput, setCustomPerKmInput] = useState('');
+  const [customMinFareInput, setCustomMinFareInput] = useState('');
+  const [extraChargeInput, setExtraChargeInput] = useState('');
+  const [extraChargeLabelInput, setExtraChargeLabelInput] = useState('');
 
   const [uploadingField, setUploadingField] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -133,6 +143,19 @@ export function DriverPortalScreen({
           setSeats(first.seats);
           setVehiclePhotoUrl(first.photoUrl || '');
           setVehiclePhotoPath(first.photoStoragePath || '');
+          setCustomBaseFareInput(
+            typeof first.customBaseFare === 'number' ? String(first.customBaseFare) : ''
+          );
+          setCustomPerKmInput(
+            typeof first.customPerKmRate === 'number' ? String(first.customPerKmRate) : ''
+          );
+          setCustomMinFareInput(
+            typeof first.customMinimumFare === 'number' ? String(first.customMinimumFare) : ''
+          );
+          setExtraChargeInput(
+            typeof first.extraChargeAmount === 'number' ? String(first.extraChargeAmount) : ''
+          );
+          setExtraChargeLabelInput(first.extraChargeLabel || '');
         }
       }
     );
@@ -334,6 +357,11 @@ export function DriverPortalScreen({
         resubmitDriver
       );
 
+      const parsedBase = customBaseFareInput.trim() ? Number(customBaseFareInput) : undefined;
+      const parsedPerKm = customPerKmInput.trim() ? Number(customPerKmInput) : undefined;
+      const parsedMin = customMinFareInput.trim() ? Number(customMinFareInput) : undefined;
+      const parsedExtra = extraChargeInput.trim() ? Number(extraChargeInput) : undefined;
+
       const vehId =
         primaryVehicle?.id || `veh_${currentUser.uid.slice(0, 20)}`;
       const resubmitVehicle = primaryVehicle?.approvalStatus === 'rejected';
@@ -342,6 +370,7 @@ export function DriverPortalScreen({
           id: vehId,
           driverUid: currentUser.uid,
           driverDisplayName: cleanName,
+          driverPhone: cleanPhone,
           driverPhotoUrl: profilePhotoUrl,
           vehicleType,
           modelName: cleanModel,
@@ -349,6 +378,11 @@ export function DriverPortalScreen({
           seats: Math.max(1, Math.min(25, seats)),
           photoUrl: vehiclePhotoUrl,
           photoStoragePath: vehiclePhotoPath,
+          customBaseFare: Number.isFinite(parsedBase) ? parsedBase : undefined,
+          customPerKmRate: Number.isFinite(parsedPerKm) ? parsedPerKm : undefined,
+          customMinimumFare: Number.isFinite(parsedMin) ? parsedMin : undefined,
+          extraChargeAmount: Number.isFinite(parsedExtra) ? parsedExtra : undefined,
+          extraChargeLabel: extraChargeLabelInput.trim() || undefined,
           isAvailable: resubmitVehicle ? false : Boolean(driverProfile?.isOnline),
         },
         Boolean(primaryVehicle),
@@ -411,6 +445,7 @@ export function DriverPortalScreen({
       await saveDriverVehicleInFirestore(
         {
           ...primaryVehicle,
+          driverPhone: primaryVehicle.driverPhone || driverProfile.phone,
           isAvailable: nextOnline,
         },
         true
@@ -436,11 +471,22 @@ export function DriverPortalScreen({
   }
 
   async function handleAcceptRide(ride: RideBooking) {
-    if (!driverProfile || !primaryVehicle) return;
+    if (!driverProfile || !primaryVehicle || !currentUser) return;
     setBusy(true);
     setBanner(null);
     try {
       await acceptRideRequestByDriver(ride.bookingId, driverProfile, primaryVehicle);
+      void sendInAppNotificationSafe({
+        recipientUid: ride.customerUid,
+        actorUid: currentUser.uid,
+        category: 'ride',
+        title: `Driver Accepted: ${driverProfile.fullName}`,
+        titleBn: `ড্রাইভার রাইড গ্রহণ করেছেন: ${driverProfile.fullName}`,
+        message: `${primaryVehicle.modelName} (${primaryVehicle.regNumber}) accepted booking ${ride.bookingId}.`,
+        messageBn: `${primaryVehicle.modelName} (${primaryVehicle.regNumber}) আপনার বুকিং ${ride.bookingId} গ্রহণ করেছেন।`,
+        targetScreen: 'rides',
+        targetEntityId: ride.bookingId,
+      });
       setBanner({
         type: 'success',
         message:
@@ -460,16 +506,28 @@ export function DriverPortalScreen({
   }
 
   async function handleProgressRide(
-    rideId: string,
+    ride: RideBooking,
     nextStatus: 'arriving' | 'started' | 'completed' | 'cancelled'
   ) {
+    if (!currentUser) return;
     setBusy(true);
     setBanner(null);
     try {
-      await updateRideStatusByDriver(rideId, nextStatus);
+      await updateRideStatusByDriver(ride.bookingId, nextStatus);
+      void sendInAppNotificationSafe({
+        recipientUid: ride.customerUid,
+        actorUid: currentUser.uid,
+        category: 'ride',
+        title: `Ride ${translateRideStatus('en', nextStatus)}`,
+        titleBn: `রাইড আপডেট: ${translateRideStatus('bn', nextStatus)}`,
+        message: `Booking ${ride.bookingId} (${ride.pickupLocationName} → ${ride.destinationLocationName}) is now ${translateRideStatus('en', nextStatus)}.`,
+        messageBn: `বুকিং ${ride.bookingId} এখন "${translateRideStatus('bn', nextStatus)}" পর্যায়ে আছে।`,
+        targetScreen: 'rides',
+        targetEntityId: ride.bookingId,
+      });
       setBanner({
         type: 'success',
-        message: `${rideId} → ${translateRideStatus(lang, nextStatus)}`,
+        message: `${ride.bookingId} → ${translateRideStatus(lang, nextStatus)}`,
       });
     } catch (err) {
       setBanner({
@@ -495,13 +553,24 @@ export function DriverPortalScreen({
             ? 'ড্রাইভার হিসেবে নিবন্ধন করতে বা রাইড রিকোয়েস্ট পেতে Google দিয়ে সাইন ইন করুন।'
             : 'Sign in with Google to register as a verified Toto, Auto, Car, or Van driver and manage rides.'}
         </p>
-        <button
-          type="button"
-          onClick={onSignInGoogle}
-          className="mt-5 min-h-[44px] rounded-xl bg-[#14532d] px-6 text-xs font-bold text-white hover:bg-[#0f4022]"
-        >
-          {tr.signInGoogleBtn}
-        </button>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={onSignInGoogle}
+            className="min-h-[44px] rounded-xl bg-[#14532d] px-6 text-xs font-bold text-white hover:bg-[#0f4022]"
+          >
+            {tr.signInGoogleBtn}
+          </button>
+          {onOpenProfile && (
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+            >
+              {tr.emailSignInTab} / {tr.forgotPasswordLink}
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -820,7 +889,7 @@ export function DriverPortalScreen({
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            void handleProgressRide(ride.bookingId, 'arriving')
+                            void handleProgressRide(ride, 'arriving')
                           }
                           className="min-h-[38px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white"
                         >
@@ -835,7 +904,7 @@ export function DriverPortalScreen({
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            void handleProgressRide(ride.bookingId, 'started')
+                            void handleProgressRide(ride, 'started')
                           }
                           className="min-h-[38px] rounded-xl bg-emerald-700 px-4 text-xs font-bold text-white"
                         >
@@ -847,7 +916,7 @@ export function DriverPortalScreen({
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            void handleProgressRide(ride.bookingId, 'completed')
+                            void handleProgressRide(ride, 'completed')
                           }
                           className="min-h-[38px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white"
                         >
@@ -870,10 +939,7 @@ export function DriverPortalScreen({
                                 : 'Cancel this assigned ride?',
                             danger: true,
                             onConfirm: () =>
-                              void handleProgressRide(
-                                ride.bookingId,
-                                'cancelled'
-                              ),
+                              void handleProgressRide(ride, 'cancelled'),
                           })
                         }
                         className="min-h-[36px] rounded-xl border border-red-200 bg-red-50 px-3 text-xs font-bold text-red-700"
@@ -1152,6 +1218,126 @@ export function DriverPortalScreen({
               />
             </label>
           </div>
+
+          {/* Optional Custom Driver Pricing & Extra Charges */}
+          {(() => {
+            const activeCat =
+              vehicleCategories.find((c) => c.id === vehicleType) ||
+              vehicleCategories[0];
+            const previewFare = activeCat
+              ? calculateDriverVehicleFare(3, activeCat, {
+                  customBaseFare: customBaseFareInput.trim()
+                    ? Number(customBaseFareInput)
+                    : undefined,
+                  customPerKmRate: customPerKmInput.trim()
+                    ? Number(customPerKmInput)
+                    : undefined,
+                  customMinimumFare: customMinFareInput.trim()
+                    ? Number(customMinFareInput)
+                    : undefined,
+                  extraChargeAmount: extraChargeInput.trim()
+                    ? Number(extraChargeInput)
+                    : undefined,
+                  extraChargeLabel: extraChargeLabelInput.trim() || undefined,
+                })
+              : null;
+
+            return (
+              <div className="rounded-2xl border border-stone-200 bg-[#f8faf8] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-stone-900">
+                      {lang === 'bn'
+                        ? 'নিজস্ব ভাড়ার হার ও অতিরিক্ত চার্জ (ঐচ্ছিক)'
+                        : 'Optional Custom Fare Rates & Extra Charges'}
+                    </h4>
+                    <p className="text-[11px] text-stone-500">
+                      {lang === 'bn'
+                        ? 'খালি রাখলে স্ট্যান্ডার্ড ক্যাটাগরি ভাড়া প্রযোজ্য হবে।'
+                        : 'Leave blank to use default category rates. Customers see your exact estimated fare when comparing drivers.'}
+                    </p>
+                  </div>
+                  {previewFare && (
+                    <span className="font-mono-nums rounded-lg bg-[#eef6f1] px-2.5 py-1 text-xs font-bold text-[#14532d]">
+                      3 km Est: ₹{previewFare.estimatedFare}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                      Base Fare (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50000}
+                      value={customBaseFareInput}
+                      onChange={(e) => setCustomBaseFareInput(e.target.value)}
+                      placeholder={activeCat ? `Def: ₹${activeCat.baseFare}` : 'Default'}
+                      className="font-mono-nums min-h-[38px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                      Per Km (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5000}
+                      value={customPerKmInput}
+                      onChange={(e) => setCustomPerKmInput(e.target.value)}
+                      placeholder={activeCat ? `Def: ₹${activeCat.perKmRate}` : 'Default'}
+                      className="font-mono-nums min-h-[38px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                      Min Fare (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50000}
+                      value={customMinFareInput}
+                      onChange={(e) => setCustomMinFareInput(e.target.value)}
+                      placeholder={activeCat ? `Def: ₹${activeCat.minimumFare}` : 'Default'}
+                      className="font-mono-nums min-h-[38px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                      Extra Charge (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20000}
+                      value={extraChargeInput}
+                      onChange={(e) => setExtraChargeInput(e.target.value)}
+                      placeholder="0"
+                      className="font-mono-nums min-h-[38px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                  <div className="col-span-2 sm:col-span-1">
+                    <label className="mb-1 block text-[11px] font-semibold text-stone-600">
+                      Extra Reason
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={extraChargeLabelInput}
+                      onChange={(e) => setExtraChargeLabelInput(e.target.value)}
+                      placeholder="Luggage / Night"
+                      className="min-h-[38px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           <button
             type="submit"

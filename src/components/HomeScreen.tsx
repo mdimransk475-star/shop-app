@@ -3,7 +3,10 @@ import {
   ArrowRight,
   Car,
   Check,
+  Clock,
+  Globe,
   Grid2x2,
+  Heart,
   MapPin,
   Megaphone,
   Plus,
@@ -24,16 +27,20 @@ import {
 } from '../config/appConfig';
 import { getTranslator, translateCategory } from '../i18n/translations';
 import {
+  CartByShop,
   Category,
   DriverVehicle,
+  FavoriteItem,
   HomepageConfig,
   HomepageCtaTarget,
   HomepageSectionConfig,
   Language,
   MarketplaceCategory,
+  Offer,
   OrderMode,
   ProductItem,
   RadiusMetersOption,
+  Review,
   ServiceArea,
   ServiceDistrict,
   Shop,
@@ -42,36 +49,56 @@ import {
   VehicleCategory,
 } from '../types/parchi';
 import {
+  computeShopSortDistanceMeters,
   doesShopMatchLocation,
   getDiscountPercent,
   isShopOpenForOrders,
   isShopVisibleToCustomers,
 } from '../utils/helpers';
+import { buildFavoriteId } from '../services/marketplaceExtrasService';
 import {
   createDefaultHomepageConfig,
   isItemWithinSchedule,
 } from '../utils/homepageConfig';
+import { getOfferTimingState } from '../utils/istTime';
+import { GeoCoords } from '../utils/locationDetect';
 import {
   AreaSelectorControl,
   formatSelectedLocationLabel,
 } from './AreaSelectorControl';
+import { OfferCountdownBadge } from './OfferCountdownBadge';
 import { ProductCard } from './ProductCard';
 import { ShopCard } from './ShopCard';
 
 interface HomeScreenProps {
   lang: Language;
   shops: Shop[];
+  allVisibleShops?: Shop[];
   marketplaceProducts: ProductItem[];
   customCategories?: MarketplaceCategory[];
   homepageConfig?: HomepageConfig;
-  activeShopId: string | null;
-  cart: Record<string, number>;
+  cartByShop: CartByShop;
   selectedCategory: Category;
   districts: ServiceDistrict[];
   areas: ServiceArea[];
   selectedLocation: UserSelectedLocation;
   radiusMeters: RadiusMetersOption;
   orderMode: OrderMode;
+  userCoords?: GeoCoords | null;
+  onCoordsDetected?: (coords: GeoCoords) => void;
+  reviews?: Review[];
+  offers?: Offer[];
+  favorites?: FavoriteItem[];
+  favoritesOnly?: boolean;
+  onToggleFavoritesOnly?: () => void;
+  onToggleFavorite?: (input: {
+    targetType: 'shop' | 'product';
+    shopId: string;
+    productId?: string;
+    title: string;
+    subtitle?: string;
+    imageUrl?: string;
+  }) => void;
   onSelectLocation: (next: UserSelectedLocation) => void;
   onChangeRadiusMeters: (next: RadiusMetersOption) => void;
   onChangeOrderMode: (mode: OrderMode) => void;
@@ -93,17 +120,25 @@ interface HomeScreenProps {
 export function HomeScreen({
   lang,
   shops,
+  allVisibleShops,
   marketplaceProducts,
   customCategories = [],
   homepageConfig,
-  activeShopId,
-  cart,
+  cartByShop,
   selectedCategory,
   districts,
   areas,
   selectedLocation,
   radiusMeters,
   orderMode,
+  userCoords,
+  onCoordsDetected,
+  reviews = [],
+  offers = [],
+  favorites = [],
+  favoritesOnly = false,
+  onToggleFavoritesOnly,
+  onToggleFavorite,
   onSelectLocation,
   onChangeRadiusMeters,
   onChangeOrderMode,
@@ -180,6 +215,22 @@ export function HomeScreen({
       ?.scrollIntoView({ behavior: 'smooth' });
   }
 
+  const favoriteIds = useMemo(
+    () => new Set(favorites.map((f) => f.id)),
+    [favorites]
+  );
+
+  const shopDistanceMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of shops) {
+      map.set(
+        s.id,
+        computeShopSortDistanceMeters(s, areas, selectedLocation, userCoords)
+      );
+    }
+    return map;
+  }, [shops, areas, selectedLocation, userCoords]);
+
   const allNearby = useMemo(() => {
     const hiddenSet = new Set(cfg.hiddenShopIds || []);
     const curatedSet = new Set(cfg.visibleShopIds || []);
@@ -187,14 +238,24 @@ export function HomeScreen({
       cfg.shopVisibilityMode === 'curated' && curatedSet.size > 0;
     const pinnedOrder = new Map<string, number>();
     (cfg.pinnedShopIds || []).forEach((id, idx) => pinnedOrder.set(id, idx));
+    const bypassRadius = selectedLocation.districtId === 'all';
 
     return shops
       .filter((s) => {
         if (!doesShopMatchLocation(s, selectedLocation)) return false;
-        if (Number(s.distanceMeters) > radiusMeters) return false;
+        if (!bypassRadius && Number(s.distanceMeters) > radiusMeters) return false;
         if (!isShopVisibleToCustomers(s)) return false;
         if (hiddenSet.has(s.id)) return false;
         if (useCurated && !curatedSet.has(s.id)) return false;
+        if (
+          favoritesOnly &&
+          !favoriteIds.has(buildFavoriteId('shop', s.id)) &&
+          !(s.items || []).some((it) =>
+            favoriteIds.has(buildFavoriteId('product', s.id, it.id))
+          )
+        ) {
+          return false;
+        }
         return true;
       })
       .sort((a, b) => {
@@ -205,7 +266,9 @@ export function HomeScreen({
           ? pinnedOrder.get(b.id)!
           : Number.MAX_SAFE_INTEGER;
         if (pinA !== pinB) return pinA - pinB;
-        return a.distanceMeters - b.distanceMeters;
+        const distA = shopDistanceMap.get(a.id) ?? Number(a.distanceMeters || 0);
+        const distB = shopDistanceMap.get(b.id) ?? Number(b.distanceMeters || 0);
+        return distA - distB;
       });
   }, [
     shops,
@@ -215,6 +278,9 @@ export function HomeScreen({
     cfg.visibleShopIds,
     cfg.shopVisibilityMode,
     cfg.pinnedShopIds,
+    favoritesOnly,
+    favoriteIds,
+    shopDistanceMap,
   ]);
 
   const nearbyById = useMemo(() => {
@@ -247,11 +313,26 @@ export function HomeScreen({
       }
     }
     return Array.from(map.values()).filter((p) => {
+      if (
+        favoritesOnly &&
+        p.shopId &&
+        !favoriteIds.has(buildFavoriteId('product', p.shopId, p.id)) &&
+        !favoriteIds.has(buildFavoriteId('shop', p.shopId))
+      ) {
+        return false;
+      }
       if (selectedCategory === 'All') return true;
       const parent = p.shopId ? nearbyById.get(p.shopId) : undefined;
       return parent?.category === selectedCategory;
     });
-  }, [marketplaceProducts, allNearby, nearbyById, selectedCategory]);
+  }, [
+    marketplaceProducts,
+    allNearby,
+    nearbyById,
+    selectedCategory,
+    favoritesOnly,
+    favoriteIds,
+  ]);
 
   const productByKey = useMemo(() => {
     const map = new Map<string, ProductItem>();
@@ -405,10 +486,9 @@ export function HomeScreen({
           const parentShop = item.shopId
             ? nearbyById.get(item.shopId)
             : undefined;
-          const qty =
-            parentShop && activeShopId === parentShop.id
-              ? cart[item.id] || 0
-              : 0;
+          const qty = parentShop
+            ? cartByShop[parentShop.id]?.[item.id] || 0
+            : 0;
           return (
             <ProductCard
               key={`${prefix}-${item.shopId}-${item.id}`}
@@ -417,6 +497,10 @@ export function HomeScreen({
               shop={parentShop}
               qty={qty}
               showShopName
+              reviews={reviews}
+              offers={offers}
+              favorites={favorites}
+              onToggleFavorite={onToggleFavorite}
               onInspect={onInspectProduct}
               onUpdateQty={onUpdateQty}
               onBuyNow={onBuyNow}
@@ -472,24 +556,45 @@ export function HomeScreen({
         )}
 
         {showSearch && (
-          <div className={showRad ? 'relative mt-3.5' : 'relative'}>
-            <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-[#14532d]/70" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={tr.searchGlobalPh}
-              autoComplete="off"
-              className="min-h-[52px] w-full rounded-2xl border border-stone-200 bg-[#f5f8f6] pl-12 pr-11 text-sm font-medium text-stone-900 placeholder:text-stone-500 transition-colors focus:border-[#14532d] focus:bg-white focus:ring-2 focus:ring-[#14532d]/15 focus:outline-none sm:text-base"
-            />
-            {searchQuery && (
+          <div className={showRad ? 'relative mt-3.5 flex items-center gap-2' : 'relative flex items-center gap-2'}>
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-[#14532d]/70" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={tr.searchGlobalPh}
+                autoComplete="off"
+                className="min-h-[52px] w-full rounded-2xl border border-stone-200 bg-[#f5f8f6] pl-12 pr-11 text-sm font-medium text-stone-900 placeholder:text-stone-500 transition-colors focus:border-[#14532d] focus:bg-white focus:ring-2 focus:ring-[#14532d]/15 focus:outline-none sm:text-base"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label={tr.clearSearch}
+                  className="absolute right-3 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-stone-500 hover:bg-stone-200/70"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            {onToggleFavoritesOnly && (favorites.length > 0 || favoritesOnly) && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label={tr.clearSearch}
-                className="absolute right-3 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-stone-500 hover:bg-stone-200/70"
+                onClick={onToggleFavoritesOnly}
+                className={`inline-flex min-h-[52px] shrink-0 items-center gap-1.5 rounded-2xl border px-3.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                  favoritesOnly
+                    ? 'border-red-300 bg-red-50 text-red-700'
+                    : 'border-stone-200 bg-[#f5f8f6] text-stone-700 hover:bg-white'
+                }`}
               >
-                <X className="h-4 w-4" />
+                <Heart
+                  className={`h-4 w-4 ${
+                    favoritesOnly ? 'fill-red-600 text-red-600' : 'text-stone-500'
+                  }`}
+                />
+                <span className="hidden sm:inline">{tr.favoritesOnlyBtn}</span>
+                <span className="font-mono-nums">({favorites.length})</span>
               </button>
             )}
           </div>
@@ -497,6 +602,33 @@ export function HomeScreen({
       </section>
     );
   }
+
+  const allCustomerShops = useMemo(
+    () => allVisibleShops || shops.filter(isShopVisibleToCustomers),
+    [allVisibleShops, shops]
+  );
+
+  const activeDistrictQuickSwitches = useMemo(() => {
+    const counts = new Map<string, { id: string; name: string; count: number }>();
+    for (const s of allCustomerShops) {
+      if (!s.districtId) continue;
+      if (s.districtId === selectedLocation.districtId && selectedLocation.areaId === 'all') {
+        continue;
+      }
+      const distObj = districts.find((d) => d.id === s.districtId);
+      const name =
+        lang === 'bn' && distObj?.nameBn
+          ? distObj.nameBn
+          : distObj?.name || s.districtName || s.districtId;
+      const existing = counts.get(s.districtId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(s.districtId, { id: s.districtId, name, count: 1 });
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+  }, [allCustomerShops, districts, lang, selectedLocation.districtId, selectedLocation.areaId]);
 
   function renderEmptyShopNotice() {
     if (allNearby.length === 0) {
@@ -509,25 +641,56 @@ export function HomeScreen({
             <MapPin className="h-6 w-6" />
           </div>
           <h2 className="font-display text-lg font-bold text-stone-900">
-            {tr.noShopsInSelectedAreaTitle(selectedAreaLabel)}
+            {favoritesOnly
+              ? lang === 'bn'
+                ? 'এই এলাকায় কোনো সংরক্ষিত পছন্দের দোকান নেই'
+                : 'No favorite shops match this location'
+              : tr.noShopsInSelectedAreaTitle(selectedAreaLabel)}
           </h2>
           <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-stone-600">
             {tr.noShopsInSelectedAreaGuide}
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+            {favoritesOnly && onToggleFavoritesOnly && (
+              <button
+                type="button"
+                onClick={onToggleFavoritesOnly}
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-5 text-sm font-bold text-white hover:bg-red-700 whitespace-nowrap"
+              >
+                <Heart className="h-4 w-4" />
+                <span>{tr.clearFilterBtn}</span>
+              </button>
+            )}
+            {allCustomerShops.length > 0 && selectedLocation.districtId !== 'all' && (
+              <button
+                type="button"
+                onClick={() =>
+                  onSelectLocation({
+                    districtId: 'all',
+                    districtName: 'All Districts',
+                    areaId: 'all',
+                    areaName: 'All Areas',
+                  })
+                }
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#14532d] px-5 text-sm font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
+              >
+                <Globe className="h-4 w-4" />
+                <span>{tr.viewAllLocationsBtn(allCustomerShops.length)}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setAreaModalOpen(true)}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#14532d] px-5 text-sm font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#14532d] bg-white px-5 text-sm font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
             >
               <MapPin className="h-4 w-4" />
               <span>{tr.changeAreaBtn}</span>
             </button>
-            {shops.length > 0 && radiusMeters < 2000 && (
+            {shops.length > 0 && radiusMeters < 2000 && selectedLocation.districtId !== 'all' && (
               <button
                 type="button"
                 onClick={() => onChangeRadiusMeters(2000)}
-                className="min-h-[44px] rounded-xl border border-[#14532d] bg-white px-5 text-sm font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
+                className="min-h-[44px] rounded-xl border border-[#14532d]/40 bg-white px-5 text-sm font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
               >
                 {tr.radiusWithin2km}
               </button>
@@ -541,6 +704,33 @@ export function HomeScreen({
               <span>{tr.addNewShopBtn}</span>
             </button>
           </div>
+
+          {activeDistrictQuickSwitches.length > 0 && (
+            <div className="mt-5 border-t border-stone-100 pt-4">
+              <p className="mb-2 text-xs font-semibold text-stone-500">
+                {tr.quickSwitchOtherDistricts}
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {activeDistrictQuickSwitches.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() =>
+                      onSelectLocation({
+                        districtId: d.id,
+                        districtName: d.name,
+                        areaId: 'all',
+                        areaName: 'All areas',
+                      })
+                    }
+                    className="rounded-xl border border-[#14532d]/25 bg-[#eef6f1] px-3 py-1.5 text-xs font-bold text-[#14532d] hover:bg-[#dfeee4]"
+                  >
+                    {d.name} ({d.count})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       );
     }
@@ -917,6 +1107,7 @@ export function HomeScreen({
                           <img
                             src={entry.imageUrl}
                             alt={entry.label}
+                            referrerPolicy="no-referrer"
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -958,6 +1149,11 @@ export function HomeScreen({
                     key={`featured-${shop.id}`}
                     lang={lang}
                     shop={shop}
+                    displayDistanceMeters={shopDistanceMap.get(shop.id)}
+                    reviews={reviews}
+                    offers={offers}
+                    favorites={favorites}
+                    onToggleFavorite={onToggleFavorite}
                     onOpenShop={onOpenShop}
                   />
                 ))}
@@ -1006,6 +1202,11 @@ export function HomeScreen({
                       key={shop.id}
                       lang={lang}
                       shop={shop}
+                      displayDistanceMeters={shopDistanceMap.get(shop.id)}
+                      reviews={reviews}
+                      offers={offers}
+                      favorites={favorites}
+                      onToggleFavorite={onToggleFavorite}
                       onOpenShop={onOpenShop}
                     />
                   ))}
@@ -1038,6 +1239,11 @@ export function HomeScreen({
         }
 
         case 'special_offers': {
+          const activeTimedOffers = offers.filter(
+            (o) =>
+              nearbyById.has(o.shopId) &&
+              getOfferTimingState(o).status === 'active'
+          );
           if (!cfg.features.showSpecialOffers || allNearby.length === 0) {
             return null;
           }
@@ -1046,7 +1252,13 @@ export function HomeScreen({
             cfg.offerBannerText,
             cfg.offerBannerTextBn
           );
-          if (specialOffers.length === 0 && !offerBannerCopy) return null;
+          if (
+            specialOffers.length === 0 &&
+            activeTimedOffers.length === 0 &&
+            !offerBannerCopy
+          ) {
+            return null;
+          }
           const title = pickLang(sec.title, sec.titleBn, tr.specialOffersTitle);
           return (
             <section
@@ -1059,13 +1271,63 @@ export function HomeScreen({
                   {title}
                 </h2>
                 <span className="font-mono-nums text-xs font-semibold text-[#15803d]">
-                  {tr.productsCount(specialOffers.length)}
+                  {activeTimedOffers.length > 0
+                    ? `${activeTimedOffers.length} ${lang === 'bn' ? 'লাইভ অফার' : 'live deals'}`
+                    : tr.productsCount(specialOffers.length)}
                 </span>
               </div>
               {offerBannerCopy && (
                 <div className="flex items-center gap-2.5 rounded-2xl border border-[#14532d]/20 bg-[#eef6f1] px-4 py-3 text-xs font-bold text-[#14532d]">
                   <Tag className="h-4 w-4 shrink-0" />
                   <span>{offerBannerCopy}</span>
+                </div>
+              )}
+              {activeTimedOffers.length > 0 && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {activeTimedOffers.slice(0, 6).map((offer) => (
+                    <button
+                      key={offer.id}
+                      type="button"
+                      onClick={() => onOpenShop(offer.shopId)}
+                      className="group flex flex-col justify-between overflow-hidden rounded-2xl border border-emerald-200 bg-white p-3.5 text-left shadow-2xs transition-all hover:-translate-y-0.5 hover:border-[#14532d]"
+                    >
+                      <div className="flex items-start gap-3">
+                        {offer.imageUrl ? (
+                          <img
+                            src={offer.imageUrl}
+                            alt={offer.title}
+                            referrerPolicy="no-referrer"
+                            className="h-14 w-14 shrink-0 rounded-xl object-cover bg-[#eef6f1]"
+                          />
+                        ) : (
+                          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
+                            <Clock className="h-6 w-6" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[11px] font-bold text-[#15803d]">
+                            {offer.shopName}
+                          </p>
+                          <p className="truncate font-display text-sm font-bold text-stone-900">
+                            {lang === 'bn' && offer.titleBn
+                              ? offer.titleBn
+                              : offer.title}
+                          </p>
+                          {offer.productName && (
+                            <p className="truncate text-[11px] text-stone-500">
+                              {offer.productName}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-3 flex items-center justify-between gap-2">
+                        <OfferCountdownBadge offer={offer} lang={lang} compact />
+                        <span className="text-[11px] font-bold text-[#14532d] group-hover:underline">
+                          {tr.viewShopBtn} →
+                        </span>
+                      </div>
+                    </button>
+                  ))}
                 </div>
               )}
               {specialOffers.length > 0 &&
@@ -1205,6 +1467,18 @@ export function HomeScreen({
                               <img
                                 src={cat.imageUrl}
                                 alt={catTitle}
+                                referrerPolicy="no-referrer"
+                                onError={(e) => {
+                                  const fallback = DEFAULT_VEHICLE_CATEGORIES.find(
+                                    (d) => d.id === cat.id
+                                  )?.imageUrl;
+                                  if (
+                                    fallback &&
+                                    (e.currentTarget as HTMLImageElement).src !== fallback
+                                  ) {
+                                    (e.currentTarget as HTMLImageElement).src = fallback;
+                                  }
+                                }}
                                 className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                               />
                               {onlineCount > 0 && (
@@ -1278,6 +1552,11 @@ export function HomeScreen({
                 key={`${sec.id}-${shop.id}`}
                 lang={lang}
                 shop={shop}
+                displayDistanceMeters={shopDistanceMap.get(shop.id)}
+                reviews={reviews}
+                offers={offers}
+                favorites={favorites}
+                onToggleFavorite={onToggleFavorite}
                 onOpenShop={onOpenShop}
               />
             ))}
@@ -1432,6 +1711,7 @@ export function HomeScreen({
             areas={areas}
             selectedLocation={selectedLocation}
             onSelectLocation={onSelectLocation}
+            onCoordsDetected={onCoordsDetected}
             externalOpen={areaModalOpen}
             onExternalOpenChange={setAreaModalOpen}
             compact
@@ -1475,6 +1755,11 @@ export function HomeScreen({
                       key={shop.id}
                       lang={lang}
                       shop={shop}
+                      displayDistanceMeters={shopDistanceMap.get(shop.id)}
+                      reviews={reviews}
+                      offers={offers}
+                      favorites={favorites}
+                      onToggleFavorite={onToggleFavorite}
                       onOpenShop={onOpenShop}
                     />
                   ))}

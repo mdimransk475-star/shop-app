@@ -574,3 +574,105 @@ export async function deleteTransportAssetFromStorage(
   }
 }
 
+export async function uploadOfferImageToStorage({
+  file,
+  ownerUid,
+  shopId,
+  offerId,
+  lang,
+  onProgress,
+}: {
+  file: File;
+  ownerUid: string;
+  shopId: string;
+  offerId: string;
+  lang: Language;
+  onProgress?: (percent: number) => void;
+}): Promise<{ url: string; storagePath: string }> {
+  const validationErr = validateProductImageFile(file, lang);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+
+  const user = auth.currentUser;
+  if (!user) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'অফারের ছবি আপলোড করতে আগে সাইন ইন করুন।'
+          : 'Please sign in first to upload offer images.'
+      ),
+      { code: 'storage/unauthenticated' }
+    );
+  }
+  if (!user.emailVerified) {
+    throw Object.assign(
+      new Error(
+        lang === 'bn'
+          ? 'অফারের ছবি আপলোড করতে ভেরিফায়েড অ্যাকাউন্ট প্রয়োজন।'
+          : 'A verified account is required to upload offer images.'
+      ),
+      { code: 'storage/unauthorized' }
+    );
+  }
+
+  await user.getIdToken();
+
+  const { blob, contentType } = await optimizeProductImageToBlob(
+    file,
+    1200,
+    0.84
+  );
+
+  const unique = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const storagePath = `offers/${safeSegment(ownerUid, user.uid)}/${safeSegment(
+    shopId,
+    'shop'
+  )}/${safeSegment(offerId, 'offer')}/offer_${unique}.jpg`;
+  const storageRef = ref(storage, storagePath);
+
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, blob, {
+      contentType,
+      cacheControl: 'public,max-age=31536000',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          const pct = Math.round(
+            (snapshot.bytesTransferred / snapshot.totalBytes) * 100
+          );
+          onProgress(pct);
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve({ url, storagePath });
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function deleteOfferImageFromStorage(
+  storagePath?: string
+): Promise<void> {
+  if (!storagePath || !storagePath.startsWith('offers/')) return;
+  try {
+    await deleteObject(ref(storage, storagePath));
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code: unknown }).code)
+        : '';
+    if (code === 'storage/object-not-found') return;
+    console.warn('Could not delete old offer image from Storage:', err);
+  }
+}
+

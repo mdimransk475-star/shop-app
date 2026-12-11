@@ -6,6 +6,7 @@ import {
   STORAGE_KEYS,
 } from '../config/appConfig';
 import {
+  CartByShop,
   CartLine,
   CustomerDetails,
   Language,
@@ -13,8 +14,10 @@ import {
   OrderMode,
   OrderRecord,
   OrderStatus,
+  ParchiByShop,
   ProductImage,
   ProductItem,
+  ServiceArea,
   Shop,
   UserSelectedLocation,
 } from '../types/parchi';
@@ -60,12 +63,30 @@ export function saveShops(shops: Shop[]): { ok: boolean; error?: string } {
   }
 }
 
-export function loadOrders(): OrderRecord[] {
+export function getOrdersStorageKey(uid?: string | null): string {
+  const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+  return cleanUid
+    ? `${STORAGE_KEYS.ORDERS}_${cleanUid}`
+    : `${STORAGE_KEYS.ORDERS}_guest`;
+}
+
+export function loadOrders(uid?: string | null): OrderRecord[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.ORDERS);
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    // Scrub legacy unscoped orders key so unattributed cached orders never leak across accounts
+    if (localStorage.getItem(STORAGE_KEYS.ORDERS) !== null) {
+      localStorage.removeItem(STORAGE_KEYS.ORDERS);
+    }
+    const raw = localStorage.getItem(getOrdersStorageKey(cleanUid));
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed.filter((entry: OrderRecord) =>
+          cleanUid
+            ? Boolean(entry && entry.customerUid === cleanUid)
+            : Boolean(entry && !entry.customerUid)
+        );
+      }
     }
   } catch (err) {
     console.warn('Could not load orders:', err);
@@ -73,9 +94,19 @@ export function loadOrders(): OrderRecord[] {
   return [];
 }
 
-export function saveOrders(orders: OrderRecord[]): boolean {
+export function saveOrders(
+  orders: OrderRecord[],
+  uid?: string | null
+): boolean {
   try {
-    localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders));
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (localStorage.getItem(STORAGE_KEYS.ORDERS) !== null) {
+      localStorage.removeItem(STORAGE_KEYS.ORDERS);
+    }
+    const scoped = orders.filter((entry) =>
+      cleanUid ? entry.customerUid === cleanUid : !entry.customerUid
+    );
+    localStorage.setItem(getOrdersStorageKey(cleanUid), JSON.stringify(scoped));
     return true;
   } catch (err) {
     console.warn('Could not save orders:', err);
@@ -83,9 +114,28 @@ export function saveOrders(orders: OrderRecord[]): boolean {
   }
 }
 
-export function loadUnlockedShops(): string[] {
+export function clearUserOrderCache(uid?: string | null): void {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.UNLOCKED_SHOPS);
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (cleanUid) {
+      localStorage.removeItem(getOrdersStorageKey(cleanUid));
+    }
+    // Always scrub legacy unkeyed orders & user-specific cached checkout/customer order details
+    localStorage.removeItem(STORAGE_KEYS.ORDERS);
+    localStorage.removeItem(STORAGE_KEYS.CUST_NAME);
+    localStorage.removeItem(STORAGE_KEYS.CUST_PHONE);
+    localStorage.removeItem(STORAGE_KEYS.CUST_LANDMARK);
+    localStorage.removeItem(STORAGE_KEYS.CUST_EMAIL);
+  } catch {
+    // ignore localStorage errors
+  }
+}
+
+export function loadUnlockedShops(uid?: string | null): string[] {
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.UNLOCKED_SHOPS);
+    if (!uid) return [];
+    const raw = sessionStorage.getItem(`${STORAGE_KEYS.UNLOCKED_SHOPS}_${uid}`);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) return arr;
@@ -96,9 +146,14 @@ export function loadUnlockedShops(): string[] {
   return [];
 }
 
-export function saveUnlockedShops(ids: string[]): void {
+export function saveUnlockedShops(ids: string[], uid?: string | null): void {
   try {
-    sessionStorage.setItem(STORAGE_KEYS.UNLOCKED_SHOPS, JSON.stringify(ids));
+    sessionStorage.removeItem(STORAGE_KEYS.UNLOCKED_SHOPS);
+    if (!uid) return;
+    sessionStorage.setItem(
+      `${STORAGE_KEYS.UNLOCKED_SHOPS}_${uid}`,
+      JSON.stringify(ids)
+    );
   } catch {
     // ignore sessionStorage error
   }
@@ -147,12 +202,63 @@ export function doesShopMatchLocation(
   loc: UserSelectedLocation | null | undefined
 ): boolean {
   if (!loc || !loc.districtId) return false;
+  if (loc.districtId === 'all') return true;
   if (!shop.districtId || !shop.areaId) return false;
   if (shop.districtId !== loc.districtId) return false;
   if (loc.areaId && loc.areaId !== 'all' && shop.areaId !== loc.areaId) {
     return false;
   }
   return true;
+}
+
+export function computeGeoDistanceMeters(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+export function computeShopSortDistanceMeters(
+  shop: Shop,
+  areas: ServiceArea[],
+  selectedLocation: UserSelectedLocation | null | undefined,
+  userCoords?: { lat: number; lng: number } | null
+): number {
+  const hasShopCoords =
+    typeof shop.lat === 'number' &&
+    typeof shop.lng === 'number' &&
+    Number.isFinite(shop.lat) &&
+    Number.isFinite(shop.lng) &&
+    (shop.lat !== 0 || shop.lng !== 0);
+
+  if (hasShopCoords && userCoords && Number.isFinite(userCoords.lat) && Number.isFinite(userCoords.lng)) {
+    return Math.max(50, computeGeoDistanceMeters(userCoords.lat, userCoords.lng, shop.lat!, shop.lng!));
+  }
+  if (hasShopCoords && selectedLocation && selectedLocation.areaId && selectedLocation.areaId !== 'all') {
+    const selectedArea = areas.find((a) => a.id === selectedLocation.areaId);
+    if (
+      selectedArea &&
+      typeof selectedArea.lat === 'number' &&
+      typeof selectedArea.lng === 'number' &&
+      Number.isFinite(selectedArea.lat) &&
+      Number.isFinite(selectedArea.lng)
+    ) {
+      return Math.max(50, computeGeoDistanceMeters(selectedArea.lat, selectedArea.lng, shop.lat!, shop.lng!));
+    }
+  }
+  return Math.max(1, Number(shop.distanceMeters || 300));
 }
 
 export function normalizeIndianWhatsApp(raw: string): string {
@@ -364,6 +470,95 @@ export function getCartStats(
   return { count, total, lines };
 }
 
+export interface MultiShopCartEntry {
+  shop: Shop;
+  lines: CartLine[];
+  count: number;
+  total: number;
+  parchiText: string;
+}
+
+export function getMultiShopCartEntries(
+  shops: Shop[],
+  cartByShop: CartByShop,
+  parchiByShop: ParchiByShop
+): MultiShopCartEntry[] {
+  const entries: MultiShopCartEntry[] = [];
+  const shopIds = new Set<string>([
+    ...Object.keys(cartByShop || {}),
+    ...Object.keys(parchiByShop || {}),
+  ]);
+
+  for (const shop of shops) {
+    if (!shopIds.has(shop.id)) continue;
+    const stats = getCartStats(shop, cartByShop[shop.id] || {});
+    const parchiText = String(parchiByShop[shop.id] || '').trim();
+    if (stats.count > 0 || parchiText.length > 0) {
+      entries.push({
+        shop,
+        lines: stats.lines,
+        count: stats.count,
+        total: stats.total,
+        parchiText,
+      });
+    }
+  }
+  return entries;
+}
+
+export function getMultiShopTotals(
+  cartByShop: CartByShop,
+  parchiByShop: ParchiByShop,
+  shops: Shop[]
+): {
+  shopCount: number;
+  itemCount: number;
+  total: number;
+  hasParchi: boolean;
+  entries: MultiShopCartEntry[];
+} {
+  const entries = getMultiShopCartEntries(shops, cartByShop, parchiByShop);
+  let itemCount = 0;
+  let total = 0;
+  let hasParchi = false;
+  for (const e of entries) {
+    itemCount += e.count;
+    total += e.total;
+    if (e.parchiText.length > 0) hasParchi = true;
+  }
+  return {
+    shopCount: entries.length,
+    itemCount,
+    total,
+    hasParchi,
+    entries,
+  };
+}
+
+export function generateUniqueOrderId(prefix = 'VP', suffixIdx?: number): string {
+  const cleanPrefix =
+    String(prefix || 'VP')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase() || 'VP';
+  const ts = Date.now().toString(36).toUpperCase();
+  let rand = '';
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    const bytes = new Uint8Array(3);
+    globalThis.crypto.getRandomValues(bytes);
+    rand = Array.from(bytes, (b) => b.toString(36).padStart(2, '0'))
+      .join('')
+      .slice(0, 4)
+      .toUpperCase();
+  } else {
+    rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  }
+  const idxPart =
+    typeof suffixIdx === 'number' && Number.isFinite(suffixIdx)
+      ? `-${suffixIdx + 1}`
+      : '';
+  return `${cleanPrefix}-${ts}-${rand}${idxPart}`;
+}
+
 export function getShopCoverImage(shop: Shop): string {
   return String(shop.photoUrl || shop.bannerUrl || '').trim();
 }
@@ -374,9 +569,14 @@ export function buildOrderSlip(
   total: number,
   customParchi: string,
   customer: CustomerDetails,
-  orderMode: OrderMode = 'delivery'
+  orderMode: OrderMode = 'delivery',
+  offerSummary?: { discountTotal?: number; appliedOfferIds?: string[]; appliedOfferTitles?: string[] }
 ) {
   const parchiText = customParchi.trim();
+  const discountTotal = Math.max(0, Math.min(total, Math.round(Number(offerSummary?.discountTotal || 0))));
+  const netTotal = Math.max(0, Math.round(total - discountTotal));
+  const appliedOfferIds = offerSummary?.appliedOfferIds || [];
+
   const itemLinesText =
     lines.length > 0
       ? lines
@@ -403,11 +603,20 @@ export function buildOrderSlip(
     msg += `*Custom Parchi:*\n${parchiText}\n\n`;
   }
 
+  if (discountTotal > 0) {
+    msg += `*Items Subtotal:* ₹${total}\n`;
+    msg += `*Offer Discount:* -₹${discountTotal}${
+      offerSummary?.appliedOfferTitles?.length
+        ? ` (${offerSummary.appliedOfferTitles.join(', ')})`
+        : ''
+    }\n`;
+  }
+
   const totalDisplay =
-    total > 0
+    netTotal > 0 || total > 0
       ? parchiText
-        ? `₹${total} + Custom Parchi`
-        : `₹${total}`
+        ? `₹${netTotal} + Custom Parchi`
+        : `₹${netTotal}`
       : 'As per Custom Parchi';
 
   msg += `*Order Total:* ${totalDisplay}\n`;
@@ -420,21 +629,43 @@ export function buildOrderSlip(
     msg += `\nEmail: ${customer.custEmail}`;
   }
 
-  return { msg, itemLinesText, parchiText, totalDisplay, total, lines, shop };
+  return {
+    msg,
+    itemLinesText,
+    parchiText,
+    totalDisplay,
+    total: netTotal,
+    subtotal: total,
+    discountTotal,
+    appliedOfferIds,
+    lines,
+    shop,
+  };
 }
 
 export function recordOrderToHistory(
   customer: CustomerDetails,
   orderData: ReturnType<typeof buildOrderSlip>,
-  channel: OrderChannel
+  channel: OrderChannel,
+  uid?: string | null,
+  options?: { orderId?: string; parentOrderId?: string }
 ): OrderRecord {
-  const orders = loadOrders();
+  const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+  const orders = loadOrders(cleanUid);
+  const resolvedOrderId = options?.orderId
+    ? String(options.orderId).trim()
+    : generateUniqueOrderId('VP');
   const entry: OrderRecord = {
-    orderId: 'VP-' + Date.now().toString(36).toUpperCase(),
+    orderId: resolvedOrderId,
+    ...(options?.parentOrderId
+      ? { parentOrderId: String(options.parentOrderId).trim() }
+      : {}),
     timestamp: new Date().toISOString(),
     channel,
     shopId: orderData.shop.id,
     shopName: orderData.shop.name,
+    ...(orderData.shop.ownerUid ? { shopOwnerUid: orderData.shop.ownerUid } : {}),
+    ...(cleanUid ? { customerUid: cleanUid } : {}),
     customerName: customer.name,
     customerPhone: customer.phone,
     customerLandmark: customer.landmark,
@@ -447,15 +678,18 @@ export function recordOrderToHistory(
       subtotal: Number(l.subtotal),
     })),
     customParchi: orderData.parchiText || '',
+    discountTotal: Number(orderData.discountTotal || 0),
+    appliedOfferIds: orderData.appliedOfferIds || [],
     total: Number(orderData.total || 0),
     totalDisplay: orderData.totalDisplay,
     fullSlip: orderData.msg,
     status: 'placed' as OrderStatus,
     statusUpdatedAt: new Date().toISOString(),
   };
-  orders.unshift(entry);
-  if (orders.length > 200) orders.length = 200;
-  saveOrders(orders);
+  const deduped = orders.filter((o) => o.orderId !== resolvedOrderId);
+  deduped.unshift(entry);
+  if (deduped.length > 200) deduped.length = 200;
+  saveOrders(deduped, cleanUid);
   return entry;
 }
 

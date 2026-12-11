@@ -1,13 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  ArrowRightLeft,
+  Bell,
+  Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  LocateFixed,
   Lock,
   LogOut,
   MessageCircle,
   Plus,
+  ShieldCheck,
+  Tag,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -20,17 +31,42 @@ import {
   translateOrderStatus,
 } from '../i18n/translations';
 import {
+  acceptShopOwnershipTransferInFirestore,
+  cancelShopOwnershipTransferInFirestore,
+  cancelShopPinResetInFirestore,
+  completeShopPinResetInFirestore,
   deleteOrderInFirestore,
+  initiateShopOwnershipTransferInFirestore,
+  OwnershipTransferError,
+  PinResetError,
+  requestShopPinResetOtpInFirestore,
+  subscribeIncomingOwnershipTransfers,
+  subscribeOutgoingOwnershipTransfers,
   subscribeOwnerOrders,
   updateOrderStatusInFirestore,
   verifyShopPinInFirestore,
+  verifyShopPinResetOtpInFirestore,
 } from '../services/firestoreService';
-import { deleteShopPhotoFromStorage } from '../services/storageService';
+import {
+  deleteOfferInFirestore,
+  saveOfferInFirestore,
+  sendInAppNotificationSafe,
+  toggleOfferEnabledInFirestore,
+} from '../services/marketplaceExtrasService';
+import {
+  deleteOfferImageFromStorage,
+  deleteShopPhotoFromStorage,
+  uploadOfferImageToStorage,
+} from '../services/storageService';
 import {
   Language,
   MarketplaceCategory,
+  Offer,
+  OfferDiscountType,
+  OfferScopeType,
   OrderRecord,
   OrderStatus,
+  OwnershipTransfer,
   ProductImage,
   ProductItem,
   ServiceArea,
@@ -50,6 +86,19 @@ import {
   saveOrders,
   syncProductImageFields,
 } from '../utils/helpers';
+import {
+  formatCountdown,
+  formatIstDateTime,
+  formatOfferDiscountBadge,
+  fromIstDateTimeLocalInput,
+  getOfferTimingState,
+  toIstDateTimeLocalInput,
+} from '../utils/istTime';
+import { requestBrowserCoordinates } from '../utils/locationDetect';
+import {
+  maskEmailAddress,
+  verifyPinAgainstHashRecord,
+} from '../utils/pinCrypto';
 import { ProductImageManager } from './ProductImageManager';
 import { ShopPhotoUploader } from './ShopPhotoUploader';
 
@@ -57,6 +106,7 @@ interface ShopkeeperScreenProps {
   lang: Language;
   shops: Shop[];
   categories: MarketplaceCategory[];
+  offers?: Offer[];
   districts: ServiceDistrict[];
   areas: ServiceArea[];
   selectedLocation: UserSelectedLocation;
@@ -66,13 +116,17 @@ interface ShopkeeperScreenProps {
   initialShowOnboarding: boolean;
   currentUser: User | null;
   isAdmin: boolean;
+  adminOwnerEmailByUid?: Record<string, string>;
   localOnlyCount: number;
   onSignInGoogle: () => Promise<void>;
+  onOpenProfile?: () => void;
   onSignOutGoogle: () => Promise<void>;
   onSyncLocalShops: () => Promise<SyncLocalResult>;
   onSelectEditorShop: (shopId: string | null) => void;
   onUnlockShop: (shopId: string) => void;
   onLockShop: (shopId: string) => void;
+  onOpenNotifications?: () => void;
+  onShopPinResetSuccess?: (shopId: string) => void;
   onLogoutAll: () => void;
   onCreateShop: (shop: Shop, pin: string) => Promise<boolean>;
   onUpdateShopDetails: (updated: Shop, newPin?: string) => Promise<boolean>;
@@ -420,6 +474,7 @@ export function ShopkeeperScreen({
   lang,
   shops,
   categories,
+  offers = [],
   districts,
   areas,
   selectedLocation,
@@ -429,13 +484,17 @@ export function ShopkeeperScreen({
   initialShowOnboarding,
   currentUser,
   isAdmin,
+  adminOwnerEmailByUid = {},
   localOnlyCount,
   onSignInGoogle,
+  onOpenProfile,
   onSignOutGoogle,
   onSyncLocalShops,
   onSelectEditorShop,
   onUnlockShop,
   onLockShop,
+  onOpenNotifications,
+  onShopPinResetSuccess,
   onLogoutAll,
   onCreateShop,
   onUpdateShopDetails,
@@ -447,7 +506,30 @@ export function ShopkeeperScreen({
   onRequestConfirm,
 }: ShopkeeperScreenProps) {
   const tr = getTranslator(lang);
-  const hasShops = shops.length > 0;
+  const myShops = useMemo(
+    () =>
+      shops.filter((s) =>
+        s.ownerUid
+          ? Boolean(currentUser?.uid && s.ownerUid === currentUser.uid)
+          : !s.draftOwnerUid ||
+            (currentUser?.uid ? s.draftOwnerUid === currentUser.uid : false)
+      ),
+    [shops, currentUser?.uid]
+  );
+  const hasShops = myShops.length > 0;
+  const otherOwnedShops = useMemo(
+    () =>
+      isAdmin
+        ? shops.filter((s) =>
+            Boolean(s.ownerUid && s.ownerUid !== currentUser?.uid)
+          )
+        : [],
+    [isAdmin, shops, currentUser?.uid]
+  );
+  const myShopsUnlockedCount = useMemo(() => {
+    const ownedIds = new Set(myShops.map((s) => s.id));
+    return unlockedShops.filter((id) => ownedIds.has(id)).length;
+  }, [myShops, unlockedShops]);
 
   const enabledDistricts = useMemo(
     () =>
@@ -495,6 +577,10 @@ export function ShopkeeperScreen({
     }
     return '';
   });
+  const [newShopBlockName, setNewShopBlockName] = useState('');
+  const [newShopVillageName, setNewShopVillageName] = useState('');
+  const [newShopLat, setNewShopLat] = useState('');
+  const [newShopLng, setNewShopLng] = useState('');
   const [newShopDistance, setNewShopDistance] = useState('300');
   const [newShopLandmark, setNewShopLandmark] = useState('');
   const [newShopDelivery, setNewShopDelivery] = useState('');
@@ -513,16 +599,78 @@ export function ShopkeeperScreen({
   const [pinError, setPinError] = useState<string | null>(null);
   const [verifyingPin, setVerifyingPin] = useState(false);
 
-  // Selected shop edit state
+  // Forgot Shop PIN recovery state
+  const [forgotPinOpen, setForgotPinOpen] = useState(false);
+  const [forgotPinStep, setForgotPinStep] = useState<
+    'account' | 'otp' | 'new_pin'
+  >('account');
+  const [resetEmailConfirm, setResetEmailConfirm] = useState('');
+  const [resetOtpInput, setResetOtpInput] = useState('');
+  const [resetNewPin, setResetNewPin] = useState('');
+  const [resetConfirmPin, setResetConfirmPin] = useState('');
+  const [showResetNewPin, setShowResetNewPin] = useState(false);
+  const [showResetConfirmPin, setShowResetConfirmPin] = useState(false);
+  const [resetMaskedEmail, setResetMaskedEmail] = useState('');
+  const [resetDeliveredViaEmail, setResetDeliveredViaEmail] = useState(false);
+  const [resetExpiresAtMs, setResetExpiresAtMs] = useState(0);
+  const [resetResendCooldownSec, setResetResendCooldownSec] = useState(0);
+  const [resetNowTick, setResetNowTick] = useState(() => Date.now());
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [pinResetSuccessBanner, setPinResetSuccessBanner] = useState<
+    string | null
+  >(null);
+
+  // Two-party Ownership Transfer state (incoming & outgoing)
+  const [incomingTransfers, setIncomingTransfers] = useState<
+    OwnershipTransfer[]
+  >([]);
+  const [outgoingTransfers, setOutgoingTransfers] = useState<
+    OwnershipTransfer[]
+  >([]);
+  const [transferCodeInputs, setTransferCodeInputs] = useState<
+    Record<string, string>
+  >({});
+  const [transferPinInputs, setTransferPinInputs] = useState<
+    Record<string, string>
+  >({});
+  const [transferPinRequiredByShop, setTransferPinRequiredByShop] = useState<
+    Record<string, boolean>
+  >({});
+  const [transferBusyByShop, setTransferBusyByShop] = useState<
+    Record<string, boolean>
+  >({});
+  const [transferErrorByShop, setTransferErrorByShop] = useState<
+    Record<string, string>
+  >({});
+  const [transferSuccessBanner, setTransferSuccessBanner] = useState<
+    string | null
+  >(null);
+
+  const [outgoingRecipientEmail, setOutgoingRecipientEmail] = useState('');
+  const [outgoingTransferBusy, setOutgoingTransferBusy] = useState(false);
+  const [outgoingTransferError, setOutgoingTransferError] = useState<
+    string | null
+  >(null);
+  const [outgoingGeneratedCodes, setOutgoingGeneratedCodes] = useState<
+    Record<string, { code: string; toEmail: string }>
+  >({});
+  const [copiedTransferCode, setCopiedTransferCode] = useState(false);
+
+  // Selected shop edit state (strictly scoped to signed-in owner's shops)
   const selectedShop =
-    shops.find((s) => s.id === editorShopId) || shops[0] || null;
-  const isOwnerOrAdmin = selectedShop
-    ? !selectedShop.ownerUid ||
-      (currentUser !== null &&
-        (selectedShop.ownerUid === currentUser.uid || isAdmin))
+    myShops.find((s) => s.id === editorShopId) || myShops[0] || null;
+  const isExactShopOwner = Boolean(
+    selectedShop?.ownerUid &&
+      currentUser &&
+      currentUser.emailVerified &&
+      selectedShop.ownerUid === currentUser.uid
+  );
+  const canManageSelectedShop = selectedShop
+    ? !selectedShop.ownerUid || isExactShopOwner
     : false;
   const isUnlocked = selectedShop
-    ? unlockedShops.includes(selectedShop.id) && isOwnerOrAdmin
+    ? unlockedShops.includes(selectedShop.id) && canManageSelectedShop
     : false;
 
   const [editShopName, setEditShopName] = useState('');
@@ -530,6 +678,10 @@ export function ShopkeeperScreen({
     useState<ShopCategory>('Kirana');
   const [editShopDistrictId, setEditShopDistrictId] = useState('');
   const [editShopAreaId, setEditShopAreaId] = useState('');
+  const [editShopBlockName, setEditShopBlockName] = useState('');
+  const [editShopVillageName, setEditShopVillageName] = useState('');
+  const [editShopLat, setEditShopLat] = useState('');
+  const [editShopLng, setEditShopLng] = useState('');
   const [editShopDistance, setEditShopDistance] = useState('300');
   const [editShopLandmark, setEditShopLandmark] = useState('');
   const [editShopDelivery, setEditShopDelivery] = useState('');
@@ -543,6 +695,32 @@ export function ShopkeeperScreen({
   const [shopDetailsBanner, setShopDetailsBanner] =
     useState<BannerState | null>(null);
   const [savingShopDetails, setSavingShopDetails] = useState(false);
+
+  // Shop Timed Offers (IST) state
+  const [offerDraftId, setOfferDraftId] = useState(
+    () => `offer_${Date.now().toString(36)}`
+  );
+  const [offerTitle, setOfferTitle] = useState('');
+  const [offerTitleBn, setOfferTitleBn] = useState('');
+  const [offerScopeType, setOfferScopeType] = useState<OfferScopeType>('shop');
+  const [offerProductId, setOfferProductId] = useState('');
+  const [offerDiscountType, setOfferDiscountType] =
+    useState<OfferDiscountType>('percent');
+  const [offerDiscountValue, setOfferDiscountValue] = useState('10');
+  const [offerMaxDiscount, setOfferMaxDiscount] = useState('');
+  const [offerMinOrder, setOfferMinOrder] = useState('');
+  const [offerBadgeText, setOfferBadgeText] = useState('');
+  const [offerStartsAt, setOfferStartsAt] = useState(() =>
+    toIstDateTimeLocalInput(new Date())
+  );
+  const [offerEndsAt, setOfferEndsAt] = useState(() =>
+    toIstDateTimeLocalInput(new Date(Date.now() + 24 * 60 * 60 * 1000))
+  );
+  const [offerImageUrl, setOfferImageUrl] = useState('');
+  const [offerImageStoragePath, setOfferImageStoragePath] = useState('');
+  const [uploadingOfferImg, setUploadingOfferImg] = useState(false);
+  const [savingOffer, setSavingOffer] = useState(false);
+  const [offerBanner, setOfferBanner] = useState<BannerState | null>(null);
 
   // Add new product state
   const [draftProductId, setDraftProductId] = useState(
@@ -602,9 +780,59 @@ export function ShopkeeperScreen({
     return unsubscribe;
   }, [currentUser?.uid, lang]);
 
+  // Real-time incoming & outgoing two-party ownership transfers
+  useEffect(() => {
+    if (!currentUser || !currentUser.emailVerified || !currentUser.email) {
+      setIncomingTransfers([]);
+      setOutgoingTransfers([]);
+      return;
+    }
+    const unsubIn = subscribeIncomingOwnershipTransfers(
+      currentUser.email,
+      setIncomingTransfers,
+      (err) => {
+        console.warn('Incoming ownership transfers listener:', err.message);
+      }
+    );
+    const unsubOut = subscribeOutgoingOwnershipTransfers(
+      currentUser.uid,
+      setOutgoingTransfers,
+      (err) => {
+        console.warn('Outgoing ownership transfers listener:', err.message);
+      }
+    );
+    return () => {
+      unsubIn();
+      unsubOut();
+    };
+  }, [currentUser?.uid, currentUser?.email, currentUser?.emailVerified]);
+
+  const activeIncomingTransfers = useMemo(
+    () =>
+      incomingTransfers.filter(
+        (t) =>
+          !t.expiresAt || new Date(t.expiresAt).getTime() > Date.now()
+      ),
+    [incomingTransfers]
+  );
+
   useEffect(() => {
     setPinInput('');
     setPinError(null);
+    setForgotPinOpen(false);
+    setForgotPinStep('account');
+    setResetEmailConfirm('');
+    setResetOtpInput('');
+    setResetNewPin('');
+    setResetConfirmPin('');
+    setShowResetNewPin(false);
+    setShowResetConfirmPin(false);
+    setResetError(null);
+    setPinResetSuccessBanner(null);
+    setResetResendCooldownSec(0);
+    setOutgoingRecipientEmail('');
+    setOutgoingTransferError(null);
+    setCopiedTransferCode(false);
     setShopDetailsBanner(null);
     setEditorBanner(null);
     setHistoryBanner(null);
@@ -615,6 +843,18 @@ export function ShopkeeperScreen({
       setEditShopCategory(selectedShop.category);
       setEditShopDistrictId(selectedShop.districtId || '');
       setEditShopAreaId(selectedShop.areaId || '');
+      setEditShopBlockName(selectedShop.blockName || '');
+      setEditShopVillageName(selectedShop.villageName || '');
+      setEditShopLat(
+        typeof selectedShop.lat === 'number' && Number.isFinite(selectedShop.lat)
+          ? String(selectedShop.lat)
+          : ''
+      );
+      setEditShopLng(
+        typeof selectedShop.lng === 'number' && Number.isFinite(selectedShop.lng)
+          ? String(selectedShop.lng)
+          : ''
+      );
       setEditShopDistance(String(selectedShop.distanceMeters));
       setEditShopLandmark(selectedShop.landmark || '');
       setEditShopDelivery(selectedShop.deliveryInfo || '');
@@ -631,8 +871,20 @@ export function ShopkeeperScreen({
       );
       setEditShopEmail(selectedShop.email || '');
       setEditShopNewPin('');
+      setOfferBanner(null);
+      setOfferProductId(selectedShop.items[0]?.id || '');
     }
   }, [selectedShop?.id, isUnlocked]);
+
+  useEffect(() => {
+    if (!forgotPinOpen) return;
+    if (forgotPinStep !== 'otp' && resetResendCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setResetNowTick(Date.now());
+      setResetResendCooldownSec((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgotPinOpen, forgotPinStep, resetResendCooldownSec]);
 
   const newShopDistrictAreas = useMemo(
     () => enabledAreas.filter((a) => a.districtId === newShopDistrictId),
@@ -645,17 +897,22 @@ export function ShopkeeperScreen({
   );
 
   const mergedOrders = useMemo(() => {
+    const ownedShopIds = new Set(myShops.map((s) => s.id));
     const byId = new Map<string, OrderRecord>();
     for (const lo of localOrders) {
-      byId.set(lo.orderId, lo);
+      if (ownedShopIds.has(lo.shopId)) {
+        byId.set(lo.orderId, lo);
+      }
     }
     for (const ro of remoteOrders) {
-      byId.set(ro.orderId, ro);
+      if (ownedShopIds.has(ro.shopId)) {
+        byId.set(ro.orderId, ro);
+      }
     }
     return Array.from(byId.values()).sort((a, b) =>
       (b.timestamp || '').localeCompare(a.timestamp || '')
     );
-  }, [localOrders, remoteOrders]);
+  }, [localOrders, remoteOrders, myShops]);
 
   async function handleCreateShopSubmit() {
     if (!currentUser) {
@@ -712,6 +969,18 @@ export function ShopkeeperScreen({
       ? newShopDraftId
       : `${slug}-${Date.now().toString(36)}`;
 
+    const parsedNewLat = newShopLat.trim() ? Number(newShopLat) : undefined;
+    const parsedNewLng = newShopLng.trim() ? Number(newShopLng) : undefined;
+    const hasNewCoords =
+      parsedNewLat !== undefined &&
+      parsedNewLng !== undefined &&
+      Number.isFinite(parsedNewLat) &&
+      Number.isFinite(parsedNewLng) &&
+      parsedNewLat >= -90 &&
+      parsedNewLat <= 90 &&
+      parsedNewLng >= -180 &&
+      parsedNewLng <= 180;
+
     const newShop: Shop = {
       id: resolvedShopId,
       name: cleanName,
@@ -719,8 +988,11 @@ export function ShopkeeperScreen({
       distanceMeters: dist,
       districtId: distObj.id,
       districtName: distObj.name,
+      blockName: newShopBlockName.trim() || areaObj.blockName || '',
       areaId: areaObj.id,
       areaName: areaObj.name,
+      villageName: newShopVillageName.trim() || areaObj.name,
+      ...(hasNewCoords ? { lat: parsedNewLat, lng: parsedNewLng } : {}),
       landmark: newShopLandmark.trim(),
       deliveryInfo: newShopDelivery.trim() || 'Free delivery · 15-20 mins',
       description: newShopDescription.trim(),
@@ -731,7 +1003,7 @@ export function ShopkeeperScreen({
       approvalStatus: 'approved',
       whatsapp: normalizedWa,
       email: newShopEmail.trim(),
-      pin: cleanPin,
+      createdByUid: currentUser.uid,
       items: [],
     };
 
@@ -744,6 +1016,10 @@ export function ShopkeeperScreen({
         `shop-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
       );
       setNewShopName('');
+      setNewShopBlockName('');
+      setNewShopVillageName('');
+      setNewShopLat('');
+      setNewShopLng('');
       setNewShopDistance('300');
       setNewShopLandmark('');
       setNewShopDelivery('');
@@ -779,18 +1055,19 @@ export function ShopkeeperScreen({
 
   async function handlePinUnlock() {
     if (!selectedShop) return;
+    setPinResetSuccessBanner(null);
     const entered = pinInput.trim();
     if (!entered) {
       setPinError(tr.errEnterPinFor(selectedShop.name));
       return;
     }
 
-    if (selectedShop.ownerUid) {
+    if (selectedShop.ownerUid || selectedShop.source === 'firestore') {
       if (!currentUser) {
         setPinError(tr.errSignInToUnlock(selectedShop.name));
         return;
       }
-      if (!isOwnerOrAdmin) {
+      if (!canManageSelectedShop) {
         setPinError(tr.ownerMismatchNote);
         return;
       }
@@ -798,10 +1075,7 @@ export function ShopkeeperScreen({
       setVerifyingPin(true);
       try {
         const valid = await verifyShopPinInFirestore(selectedShop.id, entered);
-        if (
-          valid ||
-          (selectedShop.pin && entered === String(selectedShop.pin))
-        ) {
+        if (valid) {
           setPinError(null);
           setPinInput('');
           onUnlockShop(selectedShop.id);
@@ -816,12 +1090,339 @@ export function ShopkeeperScreen({
       return;
     }
 
-    if (entered === String(selectedShop.pin)) {
+    let localMatched = false;
+    if (selectedShop.pinHash && selectedShop.pinSalt) {
+      localMatched = await verifyPinAgainstHashRecord(
+        entered,
+        selectedShop.pinHash,
+        selectedShop.pinSalt
+      );
+    } else if (selectedShop.pin) {
+      localMatched = entered === String(selectedShop.pin);
+    }
+
+    if (localMatched) {
       setPinError(null);
       setPinInput('');
       onUnlockShop(selectedShop.id);
     } else {
       setPinError(tr.errWrongPinFor(selectedShop.name));
+    }
+  }
+
+  function formatPinResetError(err: unknown): string {
+    if (err instanceof PinResetError) {
+      switch (err.code) {
+        case 'auth-required':
+          return tr.forgotPinSignInErr;
+        case 'email-unverified':
+          return tr.forgotPinUnverifiedErr;
+        case 'not-owner':
+          return tr.forgotPinNotOwnerErr(selectedShop?.name || '');
+        case 'email-mismatch':
+          return tr.forgotPinErrEmailMismatch;
+        case 'cooldown':
+          return tr.forgotPinErrCooldown;
+        case 'expired':
+          return tr.forgotPinErrExpired;
+        case 'too-many-attempts':
+          return tr.forgotPinErrTooMany;
+        case 'no-challenge':
+        case 'invalid-state':
+          return tr.forgotPinErrNoChallenge;
+        case 'invalid-otp':
+          return tr.forgotPinOtpPh;
+        case 'invalid-pin':
+          return tr.errShopPinInvalid;
+        default:
+          return err.message;
+      }
+    }
+    return formatFirebaseErrorMessage(err, lang, 'write');
+  }
+
+  function handleOpenForgotPin() {
+    setPinError(null);
+    setPinResetSuccessBanner(null);
+    setResetError(null);
+    setResetOtpInput('');
+    setResetNewPin('');
+    setResetConfirmPin('');
+    setShowResetNewPin(false);
+    setShowResetConfirmPin(false);
+    setForgotPinStep('account');
+    setResetEmailConfirm(currentUser?.email || '');
+    setForgotPinOpen(true);
+  }
+
+  async function handleBackToPinLogin() {
+    if (selectedShop?.ownerUid && currentUser && selectedShop.ownerUid === currentUser.uid) {
+      void cancelShopPinResetInFirestore(selectedShop.id);
+    }
+    setForgotPinOpen(false);
+    setForgotPinStep('account');
+    setResetOtpInput('');
+    setResetNewPin('');
+    setResetConfirmPin('');
+    setResetError(null);
+  }
+
+  async function handleRequestPinResetOtp() {
+    if (!selectedShop || !isExactShopOwner) return;
+    const cleanEmail = resetEmailConfirm.trim();
+    if (!cleanEmail) {
+      setResetError(tr.forgotPinErrEmailMismatch);
+      return;
+    }
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      const res = await requestShopPinResetOtpInFirestore(
+        selectedShop.id,
+        cleanEmail
+      );
+      setResetMaskedEmail(res.maskedEmail);
+      setResetDeliveredViaEmail(res.deliveredViaEmail);
+      setResetExpiresAtMs(res.expiresAtMs);
+      setResetNowTick(Date.now());
+      setResetResendCooldownSec(30);
+      setResetOtpInput('');
+      setForgotPinStep('otp');
+    } catch (err) {
+      setResetError(formatPinResetError(err));
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  async function handleVerifyPinResetOtp() {
+    if (!selectedShop || !isExactShopOwner) return;
+    const cleanOtp = resetOtpInput.replace(/\D/g, '').trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setResetError(tr.forgotPinOtpPh);
+      return;
+    }
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      const res = await verifyShopPinResetOtpInFirestore(
+        selectedShop.id,
+        cleanOtp
+      );
+      if (res.verified) {
+        setResetOtpInput('');
+        setResetNewPin('');
+        setResetConfirmPin('');
+        setForgotPinStep('new_pin');
+      } else if (res.lockedOut) {
+        setResetOtpInput('');
+        setForgotPinStep('account');
+        setResetError(tr.forgotPinErrTooMany);
+      } else {
+        setResetError(tr.forgotPinErrWrongOtp(res.remainingAttempts ?? 0));
+      }
+    } catch (err) {
+      const msg = formatPinResetError(err);
+      setResetError(msg);
+      if (
+        err instanceof PinResetError &&
+        (err.code === 'expired' ||
+          err.code === 'too-many-attempts' ||
+          err.code === 'no-challenge')
+      ) {
+        setForgotPinStep('account');
+      }
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  async function handleSaveResetNewPin() {
+    if (!selectedShop || !isExactShopOwner) return;
+    const cleanNew = resetNewPin.trim();
+    const cleanConfirm = resetConfirmPin.trim();
+    if (!/^\d{4,8}$/.test(cleanNew)) {
+      setResetError(tr.errShopPinInvalid);
+      return;
+    }
+    if (cleanNew !== cleanConfirm) {
+      setResetError(tr.forgotPinMismatchErr);
+      return;
+    }
+
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      await completeShopPinResetInFirestore(selectedShop.id, cleanNew);
+      onShopPinResetSuccess?.(selectedShop.id);
+      setPinInput('');
+      setPinError(null);
+      setForgotPinOpen(false);
+      setForgotPinStep('account');
+      setResetOtpInput('');
+      setResetNewPin('');
+      setResetConfirmPin('');
+      setPinResetSuccessBanner(tr.forgotPinSuccessBanner(selectedShop.name));
+    } catch (err) {
+      setResetError(formatPinResetError(err));
+      if (
+        err instanceof PinResetError &&
+        (err.code === 'expired' ||
+          err.code === 'no-challenge' ||
+          err.code === 'invalid-state')
+      ) {
+        setForgotPinStep('account');
+      }
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  function formatTransferError(err: unknown): string {
+    if (err instanceof OwnershipTransferError) {
+      switch (err.code) {
+        case 'auth-required':
+          return tr.transferAuthRequiredErr;
+        case 'email-unverified':
+          return tr.transferEmailUnverifiedErr;
+        case 'not-owner':
+          return tr.transferNotOwnerErr;
+        case 'not-recipient':
+          return tr.transferNotRecipientErr;
+        case 'expired':
+          return tr.transferExpiredErr;
+        case 'not-found':
+          return tr.transferNotFoundErr;
+        case 'too-many-attempts':
+          return tr.forgotPinErrTooMany;
+        case 'same-account':
+          return tr.transferSameAccountErr;
+        case 'invalid-email':
+          return tr.transferInvalidEmailErr;
+        case 'invalid-pin':
+          return tr.errShopPinInvalid;
+        default:
+          return err.message;
+      }
+    }
+    return formatFirebaseErrorMessage(err, lang, 'write');
+  }
+
+  async function handleInitiateTransfer() {
+    if (!selectedShop || !isExactShopOwner) return;
+    const cleanTarget = outgoingRecipientEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanTarget)) {
+      setOutgoingTransferError(tr.transferInvalidEmailErr);
+      return;
+    }
+    if (
+      currentUser?.email &&
+      cleanTarget === currentUser.email.trim().toLowerCase()
+    ) {
+      setOutgoingTransferError(tr.transferSameAccountErr);
+      return;
+    }
+
+    setOutgoingTransferBusy(true);
+    setOutgoingTransferError(null);
+    setCopiedTransferCode(false);
+    try {
+      const res = await initiateShopOwnershipTransferInFirestore(
+        selectedShop.id,
+        cleanTarget
+      );
+      setOutgoingGeneratedCodes((prev) => ({
+        ...prev,
+        [selectedShop.id]: { code: res.transferCode, toEmail: res.toEmail },
+      }));
+      setOutgoingRecipientEmail('');
+    } catch (err) {
+      setOutgoingTransferError(formatTransferError(err));
+    } finally {
+      setOutgoingTransferBusy(false);
+    }
+  }
+
+  async function handleCancelTransfer(shopId: string) {
+    setTransferBusyByShop((prev) => ({ ...prev, [shopId]: true }));
+    try {
+      await cancelShopOwnershipTransferInFirestore(shopId);
+      setOutgoingGeneratedCodes((prev) => {
+        const copy = { ...prev };
+        delete copy[shopId];
+        return copy;
+      });
+      setTransferErrorByShop((prev) => {
+        const copy = { ...prev };
+        delete copy[shopId];
+        return copy;
+      });
+    } catch (err) {
+      setOutgoingTransferError(formatTransferError(err));
+    } finally {
+      setTransferBusyByShop((prev) => ({ ...prev, [shopId]: false }));
+    }
+  }
+
+  async function handleAcceptIncomingTransfer(transfer: OwnershipTransfer) {
+    const code = (transferCodeInputs[transfer.shopId] || '').trim();
+    const fallbackPin = (transferPinInputs[transfer.shopId] || '').trim();
+    setTransferBusyByShop((prev) => ({ ...prev, [transfer.shopId]: true }));
+    setTransferErrorByShop((prev) => {
+      const copy = { ...prev };
+      delete copy[transfer.shopId];
+      return copy;
+    });
+
+    try {
+      const res = await acceptShopOwnershipTransferInFirestore(
+        transfer.shopId,
+        code,
+        fallbackPin || undefined
+      );
+      if (res.transferred) {
+        setTransferPinRequiredByShop((prev) => {
+          const copy = { ...prev };
+          delete copy[transfer.shopId];
+          return copy;
+        });
+        setTransferCodeInputs((prev) => {
+          const copy = { ...prev };
+          delete copy[transfer.shopId];
+          return copy;
+        });
+        setTransferPinInputs((prev) => {
+          const copy = { ...prev };
+          delete copy[transfer.shopId];
+          return copy;
+        });
+        setTransferSuccessBanner(tr.incomingTransferSuccess(transfer.shopName));
+        onSelectEditorShop(transfer.shopId);
+      } else if (res.lockedOut) {
+        setTransferErrorByShop((prev) => ({
+          ...prev,
+          [transfer.shopId]:
+            'Too many incorrect transfer code attempts. Ask the owner to generate a new code.',
+        }));
+      } else {
+        setTransferErrorByShop((prev) => ({
+          ...prev,
+          [transfer.shopId]: tr.forgotPinErrWrongOtp(res.remainingAttempts ?? 0),
+        }));
+      }
+    } catch (err) {
+      if (err instanceof OwnershipTransferError && err.code === 'pin-required') {
+        setTransferPinRequiredByShop((prev) => ({
+          ...prev,
+          [transfer.shopId]: true,
+        }));
+      }
+      setTransferErrorByShop((prev) => ({
+        ...prev,
+        [transfer.shopId]: formatTransferError(err),
+      }));
+    } finally {
+      setTransferBusyByShop((prev) => ({ ...prev, [transfer.shopId]: false }));
     }
   }
 
@@ -864,13 +1465,26 @@ export function ShopkeeperScreen({
       return;
     }
 
-    const newPinRaw = editShopNewPin.trim();
+    const canChangeShopPin = !selectedShop.ownerUid || isExactShopOwner;
+    const newPinRaw = canChangeShopPin ? editShopNewPin.trim() : '';
     if (newPinRaw !== '' && !/^\d{4,8}$/.test(newPinRaw)) {
       setShopDetailsBanner({ type: 'error', message: tr.errNewPinInvalid });
       return;
     }
 
     const previousStoragePath = selectedShop.photoStoragePath || '';
+    const parsedEditLat = editShopLat.trim() ? Number(editShopLat) : undefined;
+    const parsedEditLng = editShopLng.trim() ? Number(editShopLng) : undefined;
+    const hasEditCoords =
+      parsedEditLat !== undefined &&
+      parsedEditLng !== undefined &&
+      Number.isFinite(parsedEditLat) &&
+      Number.isFinite(parsedEditLng) &&
+      parsedEditLat >= -90 &&
+      parsedEditLat <= 90 &&
+      parsedEditLng >= -180 &&
+      parsedEditLng <= 180;
+
     const updated: Shop = {
       ...selectedShop,
       name: cleanName,
@@ -878,8 +1492,11 @@ export function ShopkeeperScreen({
       distanceMeters: dist,
       districtId: distObj.id,
       districtName: distObj.name,
+      blockName: editShopBlockName.trim() || areaObj.blockName || '',
       areaId: areaObj.id,
       areaName: areaObj.name,
+      villageName: editShopVillageName.trim() || areaObj.name,
+      ...(hasEditCoords ? { lat: parsedEditLat, lng: parsedEditLng } : {}),
       landmark: editShopLandmark.trim(),
       deliveryInfo: editShopDelivery.trim() || 'Free delivery · 20 mins',
       description: editShopDescription.trim(),
@@ -998,6 +1615,19 @@ export function ShopkeeperScreen({
     if (order.syncedToFirestore) {
       try {
         await updateOrderStatusInFirestore(order.orderId, nextStatus);
+        if (order.customerUid && currentUser) {
+          void sendInAppNotificationSafe({
+            recipientUid: order.customerUid,
+            actorUid: currentUser.uid,
+            category: 'order',
+            title: `Order ${order.orderId}: ${translateOrderStatus('en', nextStatus)}`,
+            titleBn: `অর্ডার ${order.orderId}: ${translateOrderStatus('bn', nextStatus)}`,
+            message: `${order.shopName} updated your order status to ${translateOrderStatus('en', nextStatus)}.`,
+            messageBn: `${order.shopName} আপনার অর্ডারের অবস্থা "${translateOrderStatus('bn', nextStatus)}" করেছে।`,
+            targetScreen: 'orders',
+            targetEntityId: order.orderId,
+          });
+        }
         setHistoryBanner({
           type: 'success',
           message:
@@ -1024,6 +1654,127 @@ export function ShopkeeperScreen({
     saveOrders(localUpdated);
     setLocalOrders(localUpdated);
   }
+
+  async function handleCreateShopOffer() {
+    if (!selectedShop || !isUnlocked) return;
+    if (!currentUser || !currentUser.emailVerified) {
+      setOfferBanner({
+        type: 'error',
+        message: tr.signInRequiredToCreateShop,
+      });
+      return;
+    }
+    const cleanTitle = offerTitle.trim();
+    const numVal = Math.round(Number(offerDiscountValue));
+    const startsIso = fromIstDateTimeLocalInput(offerStartsAt);
+    const endsIso = fromIstDateTimeLocalInput(offerEndsAt);
+
+    if (!cleanTitle) {
+      setOfferBanner({
+        type: 'error',
+        message: lang === 'bn' ? 'অফারের শিরোনাম লিখুন।' : 'Please enter an offer title.',
+      });
+      return;
+    }
+    if (!Number.isFinite(numVal) || numVal <= 0) {
+      setOfferBanner({
+        type: 'error',
+        message: lang === 'bn' ? 'সঠিক ছাড়ের পরিমাণ লিখুন।' : 'Please enter a valid discount value (> 0).',
+      });
+      return;
+    }
+    if (offerDiscountType === 'percent' && numVal > 90) {
+      setOfferBanner({
+        type: 'error',
+        message: lang === 'bn' ? 'শতকরা ছাড় ৯০%-এর বেশি হতে পারে না।' : 'Percentage discount must be 90% or less.',
+      });
+      return;
+    }
+    if (Date.parse(endsIso) <= Date.parse(startsIso)) {
+      setOfferBanner({
+        type: 'error',
+        message:
+          lang === 'bn'
+            ? 'শেষের সময় শুরুর সময়ের চেয়ে পরে হতে হবে (IST)।'
+            : 'Offer end time must be after start time (IST).',
+      });
+      return;
+    }
+    if (offerScopeType === 'product' && !offerProductId) {
+      setOfferBanner({
+        type: 'error',
+        message: lang === 'bn' ? 'একটি পণ্য নির্বাচন করুন।' : 'Select a product for product-specific offer.',
+      });
+      return;
+    }
+
+    const pickedProd =
+      offerScopeType === 'product'
+        ? selectedShop.items.find((i) => i.id === offerProductId)
+        : undefined;
+
+    setSavingOffer(true);
+    setOfferBanner(null);
+    try {
+      await saveOfferInFirestore(
+        {
+          id: offerDraftId,
+          shopId: selectedShop.id,
+          shopName: selectedShop.name,
+          shopOwnerUid: selectedShop.ownerUid || currentUser.uid,
+          scopeType: offerScopeType,
+          productId: pickedProd?.id,
+          productName: pickedProd?.name,
+          title: cleanTitle,
+          titleBn: offerTitleBn.trim(),
+          badgeText: offerBadgeText.trim(),
+          discountType: offerDiscountType,
+          discountValue: numVal,
+          maxDiscountAmount: offerMaxDiscount.trim()
+            ? Math.max(0, Math.round(Number(offerMaxDiscount)))
+            : undefined,
+          minOrderAmount: offerMinOrder.trim()
+            ? Math.max(0, Math.round(Number(offerMinOrder)))
+            : undefined,
+          startsAt: startsIso,
+          endsAt: endsIso,
+          enabled: true,
+          imageUrl: offerImageUrl,
+          imageStoragePath: offerImageStoragePath,
+          createdByUid: currentUser.uid,
+        },
+        false
+      );
+      setOfferDraftId(`offer_${Date.now().toString(36)}`);
+      setOfferTitle('');
+      setOfferTitleBn('');
+      setOfferBadgeText('');
+      setOfferDiscountValue('10');
+      setOfferMaxDiscount('');
+      setOfferMinOrder('');
+      setOfferImageUrl('');
+      setOfferImageStoragePath('');
+      setOfferBanner({
+        type: 'success',
+        message:
+          lang === 'bn'
+            ? `"${cleanTitle}" অফারটি লাইভ হয়েছে!`
+            : `Published timed offer "${cleanTitle}"!`,
+      });
+    } catch (err) {
+      setOfferBanner({
+        type: 'error',
+        message: formatFirebaseErrorMessage(err, lang, 'write'),
+      });
+    } finally {
+      setSavingOffer(false);
+    }
+  }
+
+  const shopOffers = useMemo(
+    () => (selectedShop ? offers.filter((o) => o.shopId === selectedShop.id) : []),
+    [offers, selectedShop?.id]
+  );
 
   const visibleOrders = selectedShop
     ? showAllUnlockedOrders
@@ -1107,13 +1858,24 @@ export function ShopkeeperScreen({
             <span className="flex-1 min-w-[200px] text-stone-600">
               {tr.cloudSyncNotice}
             </span>
-            <button
-              type="button"
-              onClick={onSignInGoogle}
-              className="min-h-[38px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
-            >
-              {tr.signInGoogleBtn}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onSignInGoogle}
+                className="min-h-[38px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
+              >
+                {tr.signInGoogleBtn}
+              </button>
+              {onOpenProfile && (
+                <button
+                  type="button"
+                  onClick={onOpenProfile}
+                  className="min-h-[38px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
+                >
+                  {tr.emailSignInTab} / {tr.forgotPasswordLink}
+                </button>
+              )}
+            </div>
           </>
         )}
       </div>
@@ -1132,10 +1894,109 @@ export function ShopkeeperScreen({
         </div>
       )}
 
-      {/* Onboarding Banner when 0 shops exist */}
+      {transferSuccessBanner && (
+        <div className="rounded-xl border border-[#14532d]/25 bg-[#eef6f1] px-4 py-3 text-xs font-semibold text-[#14532d]">
+          {transferSuccessBanner}
+        </div>
+      )}
+
+      {/* Pending Two-Party Ownership Transfer Invites for Signed-In Recipient */}
+      {activeIncomingTransfers.length > 0 && (
+        <div className="space-y-3">
+          {activeIncomingTransfers.map((trf) => {
+            const busy = Boolean(transferBusyByShop[trf.shopId]);
+            const errMsg = transferErrorByShop[trf.shopId];
+            const needsPin = Boolean(transferPinRequiredByShop[trf.shopId]);
+            return (
+              <section
+                key={trf.shopId}
+                className="rounded-3xl border-2 border-[#14532d]/30 bg-[#eef6f1] p-4 shadow-xs sm:p-5"
+              >
+                <div className="flex items-start gap-2.5">
+                  <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#14532d] text-white">
+                    <ArrowRightLeft className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-display text-sm font-bold text-stone-900">
+                      {tr.incomingTransferTitle}: {trf.shopName}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-stone-700">
+                      {tr.incomingTransferSub(trf.shopName, trf.fromEmail)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={transferCodeInputs[trf.shopId] || ''}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setTransferCodeInputs((prev) => ({
+                        ...prev,
+                        [trf.shopId]: val,
+                      }));
+                    }}
+                    placeholder={tr.incomingTransferCodePh}
+                    className="font-mono-nums min-h-[42px] rounded-xl border border-stone-300 bg-white px-3 text-sm font-bold tracking-widest focus:border-[#14532d] focus:outline-none"
+                  />
+                  {needsPin && (
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={8}
+                      value={transferPinInputs[trf.shopId] || ''}
+                      onChange={(e) => {
+                        const val = e.target.value.replace(/\D/g, '').slice(0, 8);
+                        setTransferPinInputs((prev) => ({
+                          ...prev,
+                          [trf.shopId]: val,
+                        }));
+                      }}
+                      placeholder={tr.incomingTransferNewPinPh}
+                      className="font-mono-nums min-h-[42px] rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                {errMsg && (
+                  <div className="mt-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                    {errMsg}
+                  </div>
+                )}
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleAcceptIncomingTransfer(trf)}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                  >
+                    {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{tr.incomingTransferAcceptBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleCancelTransfer(trf.shopId)}
+                    className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-3.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-60"
+                  >
+                    {tr.incomingTransferDeclineBtn}
+                  </button>
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Onboarding / Empty My Shops Banner */}
       {!hasShops && (
-        <div className="rounded-xl border border-[#14532d]/20 bg-[#eef6f1] px-4 py-3 text-xs font-medium text-[#14532d]">
-          {tr.noShopsOnboarding}
+        <div className="space-y-1 rounded-2xl border border-[#14532d]/20 bg-[#eef6f1] px-4 py-3 text-xs text-[#14532d]">
+          <p className="font-bold">{tr.myShopsEmptyTitle}</p>
+          <p className="text-stone-700">{tr.myShopsEmptySub}</p>
         </div>
       )}
 
@@ -1151,13 +2012,24 @@ export function ShopkeeperScreen({
               <span className="flex-1 min-w-[180px]">
                 {tr.signInRequiredToCreateShop}
               </span>
-              <button
-                type="button"
-                onClick={onSignInGoogle}
-                className="min-h-[36px] rounded-lg bg-[#14532d] px-3.5 text-xs font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
-              >
-                {tr.signInGoogleBtn}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  className="min-h-[36px] rounded-lg bg-[#14532d] px-3.5 text-xs font-bold text-white hover:bg-[#0f4022] whitespace-nowrap"
+                >
+                  {tr.signInGoogleBtn}
+                </button>
+                {onOpenProfile && (
+                  <button
+                    type="button"
+                    onClick={onOpenProfile}
+                    className="min-h-[36px] rounded-lg border border-amber-300 bg-white px-3 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1] whitespace-nowrap"
+                  >
+                    {tr.emailSignInTab} / {tr.forgotPasswordLink}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1197,6 +2069,8 @@ export function ShopkeeperScreen({
                       (a) => a.districtId === nextDist
                     );
                     setNewShopAreaId(firstArea?.id || '');
+                    setNewShopBlockName(firstArea?.blockName || '');
+                    setNewShopVillageName(firstArea?.name || '');
                   }}
                   className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none"
                 >
@@ -1218,7 +2092,15 @@ export function ShopkeeperScreen({
                 <select
                   id="newShopArea"
                   value={newShopAreaId}
-                  onChange={(e) => setNewShopAreaId(e.target.value)}
+                  onChange={(e) => {
+                    const areaId = e.target.value;
+                    setNewShopAreaId(areaId);
+                    const pickedArea = enabledAreas.find((a) => a.id === areaId);
+                    if (pickedArea) {
+                      setNewShopBlockName(pickedArea.blockName || '');
+                      setNewShopVillageName(pickedArea.name || '');
+                    }
+                  }}
                   disabled={!newShopDistrictId || newShopDistrictAreas.length === 0}
                   className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none disabled:bg-stone-50"
                 >
@@ -1229,6 +2111,73 @@ export function ShopkeeperScreen({
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-stone-700">
+                  {lang === 'bn' ? 'ব্লক / অঞ্চল (ঐচ্ছিক)' : 'Block / Subdivision (optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={newShopBlockName}
+                  onChange={(e) => setNewShopBlockName(e.target.value)}
+                  placeholder="e.g., Sagardighi / Rampurhat"
+                  className="min-h-[42px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-stone-700">
+                  {lang === 'bn' ? 'গ্রামের নাম (ঐচ্ছিক)' : 'Village / Para Name (optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={newShopVillageName}
+                  onChange={(e) => setNewShopVillageName(e.target.value)}
+                  placeholder="e.g., Nonanaga"
+                  className="min-h-[42px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-stone-200 bg-[#f5f8f6] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-stone-700">
+                  {lang === 'bn' ? 'দোকানের আসল GPS স্থানাঙ্ক (ঐচ্ছিক)' : 'Real Store GPS Coordinates (optional, for distance sort)'}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const coords = await requestBrowserCoordinates();
+                    if (coords) {
+                      setNewShopLat(coords.lat.toFixed(6));
+                      setNewShopLng(coords.lng.toFixed(6));
+                    }
+                  }}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#14532d]/30 bg-white px-2.5 text-[11px] font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                >
+                  <LocateFixed className="h-3.5 w-3.5" />
+                  <span>{lang === 'bn' ? 'বর্তমান GPS নিন' : 'Use Current GPS'}</span>
+                </button>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  step="any"
+                  value={newShopLat}
+                  onChange={(e) => setNewShopLat(e.target.value)}
+                  placeholder="Latitude (e.g., 24.301)"
+                  className="font-mono-nums min-h-[38px] rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                />
+                <input
+                  type="number"
+                  step="any"
+                  value={newShopLng}
+                  onChange={(e) => setNewShopLng(e.target.value)}
+                  placeholder="Longitude (e.g., 88.081)"
+                  className="font-mono-nums min-h-[38px] rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                />
               </div>
             </div>
 
@@ -1501,7 +2450,7 @@ export function ShopkeeperScreen({
               onChange={(e) => onSelectEditorShop(e.target.value)}
               className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm font-medium text-stone-900 focus:border-[#14532d] focus:outline-none"
             >
-              {shops.map((shop) => {
+              {myShops.map((shop) => {
                 const rangeText =
                   shop.distanceMeters <= MAX_RADIUS_METERS
                     ? `${shop.distanceMeters}m`
@@ -1544,71 +2493,497 @@ export function ShopkeeperScreen({
                 )}
               </span>
               <span className="text-stone-500 tabular-nums">
-                {tr.shopsUnlockedCount(unlockedShops.length)}
+                {tr.shopsUnlockedCount(myShopsUnlockedCount)}
               </span>
             </div>
+
+            {isExactShopOwner && currentUser?.email && (
+              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-medium text-[#14532d]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {tr.verifiedOwnerLabel}: <strong>{currentUser.email}</strong>
+                </span>
+                <span className="font-mono-nums text-stone-400">
+                  (UID: {selectedShop.ownerUid?.slice(0, 10)}...)
+                </span>
+              </div>
+            )}
           </section>
 
-          {/* Per-Shop PIN Login Card */}
+          {/* Per-Shop PIN Login Card & Forgot Shop PIN Flow */}
           {!isUnlocked ? (
             <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5">
-              <h3 className="font-display text-base font-bold text-stone-900">
-                {tr.unlockTitle(selectedShop.name)}
-              </h3>
-              <p className="mt-1 text-xs text-stone-600">
-                {tr.unlockHint(selectedShop.name)}
-              </p>
+              {!forgotPinOpen ? (
+                <>
+                  <h3 className="font-display text-base font-bold text-stone-900">
+                    {tr.unlockTitle(selectedShop.name)}
+                  </h3>
+                  <p className="mt-1 text-xs text-stone-600">
+                    {tr.unlockHint(selectedShop.name)}
+                  </p>
 
-              {selectedShop.ownerUid && !currentUser && (
-                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
-                  {tr.cloudSyncNotice}
-                </div>
-              )}
+                  {selectedShop.ownerUid && !currentUser && (
+                    <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
+                      {tr.cloudSyncNotice}
+                    </div>
+                  )}
 
-              {selectedShop.ownerUid && currentUser && !isOwnerOrAdmin && (
-                <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-                  {tr.ownerMismatchNote}
-                </div>
-              )}
+                  {selectedShop.ownerUid && currentUser && !canManageSelectedShop && (
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                      {tr.ownerMismatchNote}
+                    </div>
+                  )}
 
-              <div className="mt-3 space-y-3">
-                <div>
-                  <label
-                    htmlFor="shopkeeperPinInput"
-                    className="mb-1 block text-xs font-semibold text-stone-700"
-                  >
-                    {tr.shopPinLabel}
-                  </label>
-                  <input
-                    id="shopkeeperPinInput"
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={8}
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handlePinUnlock();
-                    }}
-                    placeholder={tr.enterPinPh}
-                    className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
-                  />
-                </div>
+                  {pinResetSuccessBanner && (
+                    <div className="mt-3 rounded-xl border border-[#14532d]/25 bg-[#eef6f1] px-3 py-2.5 text-xs font-semibold text-[#14532d]">
+                      {pinResetSuccessBanner}
+                    </div>
+                  )}
 
-                {pinError && (
-                  <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-                    {pinError}
+                  <div className="mt-3 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="shopkeeperPinInput"
+                        className="mb-1 block text-xs font-semibold text-stone-700"
+                      >
+                        {tr.shopPinLabel}
+                      </label>
+                      <input
+                        id="shopkeeperPinInput"
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={8}
+                        value={pinInput}
+                        onChange={(e) => {
+                          setPinInput(e.target.value);
+                          if (pinError) setPinError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handlePinUnlock();
+                        }}
+                        placeholder={tr.enterPinPh}
+                        className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                      />
+                      <div className="mt-1.5 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={handleOpenForgotPin}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg px-1.5 text-xs font-bold text-[#14532d] underline-offset-2 hover:bg-[#eef6f1] hover:underline"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>{tr.forgotShopPinLink}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {pinError && (
+                      <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                        {pinError}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={verifyingPin}
+                      onClick={handlePinUnlock}
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                    >
+                      {verifyingPin && (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      )}
+                      <span>
+                        {verifyingPin ? tr.verifyingPinBtn : tr.unlockThisShop}
+                      </span>
+                    </button>
                   </div>
-                )}
+                </>
+              ) : (
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
+                        <KeyRound className="h-4 w-4" />
+                      </span>
+                      <h3 className="font-display text-base font-bold text-stone-900">
+                        {tr.resetShopPinTitle(selectedShop.name)}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={resetBusy}
+                      onClick={() => void handleBackToPinLogin()}
+                      className="min-h-[36px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-60"
+                    >
+                      {tr.backToPinLogin}
+                    </button>
+                  </div>
 
-                <button
-                  type="button"
-                  disabled={verifyingPin}
-                  onClick={handlePinUnlock}
-                  className="min-h-[44px] w-full rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
-                >
-                  {tr.unlockThisShop}
-                </button>
-              </div>
+                  {!selectedShop.ownerUid ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs font-semibold text-amber-900">
+                      {tr.forgotPinLocalOnlyErr}
+                    </div>
+                  ) : !currentUser ? (
+                    <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs font-semibold text-amber-900">
+                      <p>{tr.forgotPinSignInErr}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={onSignInGoogle}
+                          className="min-h-[38px] rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
+                        >
+                          {tr.signInGoogleBtn}
+                        </button>
+                        {onOpenProfile && (
+                          <button
+                            type="button"
+                            onClick={onOpenProfile}
+                            className="min-h-[38px] rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                          >
+                            {tr.emailSignInTab}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : !currentUser.emailVerified ? (
+                    <div className="space-y-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-xs font-semibold text-red-700">
+                      <p>{tr.forgotPinUnverifiedErr}</p>
+                      {onOpenProfile && (
+                        <button
+                          type="button"
+                          onClick={onOpenProfile}
+                          className="min-h-[36px] rounded-xl border border-red-300 bg-white px-3 text-xs font-bold text-red-700 hover:bg-red-50"
+                        >
+                          {tr.verifyEmailBtn}
+                        </button>
+                      )}
+                    </div>
+                  ) : selectedShop.ownerUid !== currentUser.uid ? (
+                    <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-xs font-semibold text-red-700">
+                      {tr.forgotPinNotOwnerErr(selectedShop.name)}
+                    </div>
+                  ) : (
+                    <>
+                      {/* Step 1: Registered Owner Account Confirmation & OTP Request */}
+                      {forgotPinStep === 'account' && (
+                        <div className="space-y-3">
+                          <div className="flex items-start gap-2.5 rounded-xl border border-[#14532d]/20 bg-[#eef6f1] px-3.5 py-2.5 text-xs text-[#14532d]">
+                            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
+                            <div>
+                              <p className="font-bold">
+                                {tr.forgotPinVerifiedAccountLabel}
+                              </p>
+                              <p className="mt-0.5 font-medium break-all">
+                                {currentUser.email}
+                              </p>
+                            </div>
+                          </div>
+
+                          <p className="text-xs text-stone-600">
+                            {tr.forgotPinConfirmEmailHint(
+                              maskEmailAddress(currentUser.email || '')
+                            )}
+                          </p>
+
+                          <div>
+                            <label
+                              htmlFor="forgotPinOwnerEmail"
+                              className="mb-1 block text-xs font-semibold text-stone-700"
+                            >
+                              {tr.forgotPinConfirmEmailLabel}
+                            </label>
+                            <input
+                              id="forgotPinOwnerEmail"
+                              type="email"
+                              autoComplete="email"
+                              value={resetEmailConfirm}
+                              onChange={(e) => {
+                                setResetEmailConfirm(e.target.value);
+                                if (resetError) setResetError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  void handleRequestPinResetOtp();
+                                }
+                              }}
+                              placeholder={tr.forgotPinEmailPh}
+                              className="min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                            />
+                          </div>
+
+                          {resetError && (
+                            <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                              {resetError}
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={resetBusy}
+                            onClick={() => void handleRequestPinResetOtp()}
+                            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                          >
+                            {resetBusy && (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            )}
+                            <span>
+                              {resetBusy
+                                ? tr.forgotPinSendingOtpBtn
+                                : tr.forgotPinSendOtpBtn}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Step 2: Enter & Verify 6-Digit OTP */}
+                      {forgotPinStep === 'otp' && (
+                        <div className="space-y-3">
+                          <div className="space-y-2 rounded-xl border border-[#14532d]/20 bg-[#eef6f1] px-3.5 py-2.5 text-xs text-[#14532d]">
+                            <p className="font-semibold">
+                              {tr.forgotPinOtpSentNotice(
+                                resetMaskedEmail ||
+                                  maskEmailAddress(currentUser.email || ''),
+                                resetDeliveredViaEmail
+                              )}
+                            </p>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono-nums text-[11px] font-bold">
+                                {(() => {
+                                  const remSec = Math.max(
+                                    0,
+                                    Math.floor(
+                                      (resetExpiresAtMs - resetNowTick) / 1000
+                                    )
+                                  );
+                                  const mm = String(
+                                    Math.floor(remSec / 60)
+                                  ).padStart(2, '0');
+                                  const ss = String(remSec % 60).padStart(
+                                    2,
+                                    '0'
+                                  );
+                                  return tr.forgotPinExpiresIn(`${mm}:${ss}`);
+                                })()}
+                              </span>
+                              {onOpenNotifications && (
+                                <button
+                                  type="button"
+                                  onClick={onOpenNotifications}
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#14532d]/30 bg-white px-2.5 text-[11px] font-bold text-[#14532d] hover:bg-[#f5f8f6]"
+                                >
+                                  <Bell className="h-3.5 w-3.5" />
+                                  <span>{tr.forgotPinOpenAlertsBtn}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="forgotPinOtpInput"
+                              className="mb-1 block text-xs font-semibold text-stone-700"
+                            >
+                              {tr.forgotPinOtpLabel}
+                            </label>
+                            <input
+                              id="forgotPinOtpInput"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              maxLength={6}
+                              value={resetOtpInput}
+                              onChange={(e) => {
+                                setResetOtpInput(
+                                  e.target.value.replace(/\D/g, '').slice(0, 6)
+                                );
+                                if (resetError) setResetError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  void handleVerifyPinResetOtp();
+                                }
+                              }}
+                              placeholder={tr.forgotPinOtpPh}
+                              className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-center text-base font-bold tracking-[0.35em] focus:border-[#14532d] focus:outline-none"
+                            />
+                          </div>
+
+                          {resetError && (
+                            <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                              {resetError}
+                            </div>
+                          )}
+
+                          <div className="flex flex-col gap-2 sm:flex-row">
+                            <button
+                              type="button"
+                              disabled={resetBusy}
+                              onClick={() => void handleVerifyPinResetOtp()}
+                              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                            >
+                              {resetBusy && (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              )}
+                              <span>
+                                {resetBusy
+                                  ? tr.forgotPinVerifyingOtpBtn
+                                  : tr.forgotPinVerifyOtpBtn}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={resetBusy || resetResendCooldownSec > 0}
+                              onClick={() => void handleRequestPinResetOtp()}
+                              className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-4 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-60"
+                            >
+                              {resetResendCooldownSec > 0
+                                ? tr.forgotPinResendWait(resetResendCooldownSec)
+                                : tr.forgotPinResendOtpBtn}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Step 3: Create & Confirm New Shop PIN */}
+                      {forgotPinStep === 'new_pin' && (
+                        <div className="space-y-3">
+                          <div className="flex items-center gap-2 rounded-xl border border-[#14532d]/20 bg-[#eef6f1] px-3.5 py-2.5 text-xs font-semibold text-[#14532d]">
+                            <ShieldCheck className="h-4 w-4 shrink-0" />
+                            <span>{tr.forgotPinOtpVerifiedNote}</span>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div>
+                              <label
+                                htmlFor="forgotPinNewInput"
+                                className="mb-1 block text-xs font-semibold text-stone-700"
+                              >
+                                {tr.forgotPinNewPinLabel}
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="forgotPinNewInput"
+                                  type={showResetNewPin ? 'text' : 'password'}
+                                  inputMode="numeric"
+                                  autoComplete="new-password"
+                                  maxLength={8}
+                                  value={resetNewPin}
+                                  onChange={(e) => {
+                                    setResetNewPin(
+                                      e.target.value
+                                        .replace(/\D/g, '')
+                                        .slice(0, 8)
+                                    );
+                                    if (resetError) setResetError(null);
+                                  }}
+                                  placeholder={tr.forgotPinNewPinPh}
+                                  className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 pl-3 pr-10 text-sm focus:border-[#14532d] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    showResetNewPin ? 'Hide PIN' : 'Show PIN'
+                                  }
+                                  onClick={() =>
+                                    setShowResetNewPin((prev) => !prev)
+                                  }
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-stone-500 hover:bg-stone-100"
+                                >
+                                  {showResetNewPin ? (
+                                    <EyeOff className="h-4 w-4" />
+                                  ) : (
+                                    <Eye className="h-4 w-4" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor="forgotPinConfirmInput"
+                                className="mb-1 block text-xs font-semibold text-stone-700"
+                              >
+                                {tr.forgotPinConfirmPinLabel}
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="forgotPinConfirmInput"
+                                  type={
+                                    showResetConfirmPin ? 'text' : 'password'
+                                  }
+                                  inputMode="numeric"
+                                  autoComplete="new-password"
+                                  maxLength={8}
+                                  value={resetConfirmPin}
+                                  onChange={(e) => {
+                                    setResetConfirmPin(
+                                      e.target.value
+                                        .replace(/\D/g, '')
+                                        .slice(0, 8)
+                                    );
+                                    if (resetError) setResetError(null);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      void handleSaveResetNewPin();
+                                    }
+                                  }}
+                                  placeholder={tr.forgotPinConfirmPinPh}
+                                  className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 pl-3 pr-10 text-sm focus:border-[#14532d] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    showResetConfirmPin
+                                      ? 'Hide PIN'
+                                      : 'Show PIN'
+                                  }
+                                  onClick={() =>
+                                    setShowResetConfirmPin((prev) => !prev)
+                                  }
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-stone-500 hover:bg-stone-100"
+                                >
+                                  {showResetConfirmPin ? (
+                                    <EyeOff className="h-4 w-4" />
+                                  ) : (
+                                    <Eye className="h-4 w-4" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          <p className="text-[11px] text-stone-500">
+                            {tr.forgotPinInvalidateHint}
+                          </p>
+
+                          {resetError && (
+                            <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                              {resetError}
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={resetBusy}
+                            onClick={() => void handleSaveResetNewPin()}
+                            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                          >
+                            {resetBusy && (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            )}
+                            <span>
+                              {resetBusy
+                                ? tr.forgotPinSavingNewBtn
+                                : tr.forgotPinSaveNewBtn}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </section>
           ) : (
             /* Authenticated Shop Editor View */
@@ -1696,7 +3071,7 @@ export function ShopkeeperScreen({
                       >
                         {tr.shopDistrictLabel}
                       </label>
-                      <select
+                        <select
                         id="editShopDistrict"
                         value={editShopDistrictId}
                         onChange={(e) => {
@@ -1706,6 +3081,8 @@ export function ShopkeeperScreen({
                             (a) => a.districtId === nextDist
                           );
                           setEditShopAreaId(firstArea?.id || '');
+                          setEditShopBlockName(firstArea?.blockName || '');
+                          setEditShopVillageName(firstArea?.name || '');
                         }}
                         className="min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm focus:border-[#14532d] focus:outline-none"
                       >
@@ -1729,7 +3106,15 @@ export function ShopkeeperScreen({
                       <select
                         id="editShopArea"
                         value={editShopAreaId}
-                        onChange={(e) => setEditShopAreaId(e.target.value)}
+                        onChange={(e) => {
+                          const areaId = e.target.value;
+                          setEditShopAreaId(areaId);
+                          const picked = enabledAreas.find((a) => a.id === areaId);
+                          if (picked) {
+                            setEditShopBlockName(picked.blockName || '');
+                            setEditShopVillageName(picked.name || '');
+                          }
+                        }}
                         disabled={
                           !editShopDistrictId ||
                           editShopDistrictAreas.length === 0
@@ -1745,6 +3130,73 @@ export function ShopkeeperScreen({
                           </option>
                         ))}
                       </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-stone-700">
+                        {lang === 'bn' ? 'ব্লক / অঞ্চল (ঐচ্ছিক)' : 'Block / Subdivision (optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={editShopBlockName}
+                        onChange={(e) => setEditShopBlockName(e.target.value)}
+                        placeholder="e.g., Sagardighi / Rampurhat"
+                        className="min-h-[42px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-stone-700">
+                        {lang === 'bn' ? 'গ্রামের নাম (ঐচ্ছিক)' : 'Village / Para Name (optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={editShopVillageName}
+                        onChange={(e) => setEditShopVillageName(e.target.value)}
+                        placeholder="e.g., Nonanaga"
+                        className="min-h-[42px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-stone-200 bg-[#f5f8f6] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-stone-700">
+                        {lang === 'bn' ? 'দোকানের GPS স্থানাঙ্ক (ঐচ্ছিক)' : 'Store GPS Coordinates (optional)'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const coords = await requestBrowserCoordinates();
+                          if (coords) {
+                            setEditShopLat(coords.lat.toFixed(6));
+                            setEditShopLng(coords.lng.toFixed(6));
+                          }
+                        }}
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#14532d]/30 bg-white px-2.5 text-[11px] font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                      >
+                        <LocateFixed className="h-3.5 w-3.5" />
+                        <span>{lang === 'bn' ? 'বর্তমান GPS নিন' : 'Use Current GPS'}</span>
+                      </button>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        value={editShopLat}
+                        onChange={(e) => setEditShopLat(e.target.value)}
+                        placeholder="Latitude"
+                        className="font-mono-nums min-h-[38px] rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        value={editShopLng}
+                        onChange={(e) => setEditShopLng(e.target.value)}
+                        placeholder="Longitude"
+                        className="font-mono-nums min-h-[38px] rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                      />
                     </div>
                   </div>
 
@@ -1936,28 +3388,30 @@ export function ShopkeeperScreen({
                         className="min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
                       />
                     </div>
-                    <div>
-                      <label
-                        htmlFor="editShopNewPin"
-                        className="mb-1 block text-xs font-semibold text-stone-700"
-                      >
-                        {tr.newPinOpt}
-                      </label>
-                      <input
-                        id="editShopNewPin"
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={8}
-                        value={editShopNewPin}
-                        onChange={(e) =>
-                          setEditShopNewPin(
-                            e.target.value.replace(/\D/g, '').slice(0, 8)
-                          )
-                        }
-                        placeholder={tr.newPinPh}
-                        className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
-                      />
-                    </div>
+                    {(!selectedShop.ownerUid || isExactShopOwner) && (
+                      <div>
+                        <label
+                          htmlFor="editShopNewPin"
+                          className="mb-1 block text-xs font-semibold text-stone-700"
+                        >
+                          {tr.newPinOpt}
+                        </label>
+                        <input
+                          id="editShopNewPin"
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={8}
+                          value={editShopNewPin}
+                          onChange={(e) =>
+                            setEditShopNewPin(
+                              e.target.value.replace(/\D/g, '').slice(0, 8)
+                            )
+                          }
+                          placeholder={tr.newPinPh}
+                          className="font-mono-nums min-h-[44px] w-full rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -1999,6 +3453,145 @@ export function ShopkeeperScreen({
                   )}
                 </div>
               </section>
+
+              {/* 1B. Ownership & Multi-Device Access + Owner-Authorized Transfer */}
+              {isExactShopOwner && selectedShop.ownerUid && (
+                <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#eef6f1] text-[#14532d]">
+                      <ArrowRightLeft className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <h3 className="font-display text-base font-bold text-stone-900">
+                        {tr.transferOwnershipTitle}
+                      </h3>
+                      <p className="mt-0.5 text-xs text-stone-600">
+                        {tr.shopAccountSyncNote}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 rounded-xl border border-[#14532d]/20 bg-[#eef6f1] px-3.5 py-2.5 text-xs text-[#14532d]">
+                    <p className="font-bold">
+                      {tr.verifiedOwnerLabel}: {currentUser?.email}
+                    </p>
+                    <p className="mt-0.5 font-mono-nums text-[11px] text-stone-700">
+                      Owner UID: {selectedShop.ownerUid}
+                      {selectedShop.createdByUid
+                        ? ` · Creator UID: ${selectedShop.createdByUid}`
+                        : ''}
+                    </p>
+                  </div>
+
+                  {(() => {
+                    const activeOutgoing = outgoingTransfers.find(
+                      (t) =>
+                        t.shopId === selectedShop.id &&
+                        (!t.expiresAt ||
+                          new Date(t.expiresAt).getTime() > Date.now())
+                    );
+                    const generated = outgoingGeneratedCodes[selectedShop.id];
+
+                    if (activeOutgoing) {
+                      return (
+                        <div className="mt-3 space-y-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950">
+                          <p className="font-semibold">
+                            {tr.transferActiveNotice(activeOutgoing.toEmail)}
+                          </p>
+                          {generated && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono-nums rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-base font-bold tracking-[0.25em] text-[#14532d]">
+                                {generated.code}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ok = await copyTextToClipboard(
+                                    generated.code
+                                  );
+                                  if (ok) {
+                                    setCopiedTransferCode(true);
+                                    setTimeout(
+                                      () => setCopiedTransferCode(false),
+                                      2500
+                                    );
+                                  }
+                                }}
+                                className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-800 hover:bg-stone-50"
+                              >
+                                {copiedTransferCode ? (
+                                  <Check className="h-3.5 w-3.5 text-[#14532d]" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {copiedTransferCode
+                                    ? tr.transferCodeCopied
+                                    : tr.transferCodeCopyBtn}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            disabled={Boolean(
+                              transferBusyByShop[selectedShop.id]
+                            )}
+                            onClick={() =>
+                              void handleCancelTransfer(selectedShop.id)
+                            }
+                            className="min-h-[36px] rounded-xl border border-red-200 bg-white px-3 text-xs font-bold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                          >
+                            {tr.transferCancelBtn}
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="mt-3 space-y-2.5">
+                        <p className="text-xs text-stone-600">
+                          {tr.transferOwnershipSub}
+                        </p>
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <input
+                            type="email"
+                            value={outgoingRecipientEmail}
+                            onChange={(e) => {
+                              setOutgoingRecipientEmail(e.target.value);
+                              if (outgoingTransferError)
+                                setOutgoingTransferError(null);
+                            }}
+                            placeholder={tr.transferRecipientEmailPh}
+                            aria-label={tr.transferRecipientEmailLabel}
+                            className="min-h-[42px] flex-1 rounded-xl border border-stone-300 px-3 text-sm focus:border-[#14532d] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={outgoingTransferBusy}
+                            onClick={() => void handleInitiateTransfer()}
+                            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {outgoingTransferBusy && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            )}
+                            <span>
+                              {outgoingTransferBusy
+                                ? tr.transferGeneratingBtn
+                                : tr.transferGenerateCodeBtn}
+                            </span>
+                          </button>
+                        </div>
+                        {outgoingTransferError && (
+                          <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                            {outgoingTransferError}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </section>
+              )}
 
               {/* 2. Add New Product */}
               <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5">
@@ -2562,9 +4155,424 @@ export function ShopkeeperScreen({
                   )}
                 </div>
               </section>
+
+              {/* 5. Shop Timed Offers & Discounts (IST) */}
+              <section className="space-y-3 rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="flex items-center gap-2 font-display text-base font-bold text-stone-900">
+                      <Tag className="h-4 w-4 text-[#14532d]" />
+                      <span>
+                        {lang === 'bn'
+                          ? '৫. সময়-সীমিত অফার ও ডিসকাউন্ট (IST)'
+                          : '5. Timed Offers & Flash Deals (IST)'}
+                      </span>
+                    </h3>
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      {lang === 'bn'
+                        ? 'ভারতীয় সময় (IST) অনুযায়ী শুরু ও শেষ সময় দিন। মেয়াদ শেষ হলে স্বয়ংক্রিয়ভাবে বন্ধ হবে।'
+                        : 'Schedule shop-wide or product discounts using India Standard Time (IST). Expired offers stop automatically.'}
+                    </p>
+                  </div>
+                </div>
+
+                {selectedShop.ownerUid && (
+                  <div className="space-y-3 rounded-2xl border border-stone-200 bg-[#f5f8f6] p-3.5">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'অফার শিরোনাম *' : 'Offer Title *'}
+                        </label>
+                        <input
+                          type="text"
+                          value={offerTitle}
+                          onChange={(e) => setOfferTitle(e.target.value)}
+                          placeholder="e.g., Evening Fresh Vegetable Deal"
+                          className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'বাংলা শিরোনাম (ঐচ্ছিক)' : 'Bengali Title (optional)'}
+                        </label>
+                        <input
+                          type="text"
+                          value={offerTitleBn}
+                          onChange={(e) => setOfferTitleBn(e.target.value)}
+                          placeholder="যেমন: সন্ধ্যার তাজা সবজিতে ছাড়"
+                          className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'অফারের ধরন' : 'Scope'}
+                        </label>
+                        <select
+                          value={offerScopeType}
+                          onChange={(e) =>
+                            setOfferScopeType(e.target.value as OfferScopeType)
+                          }
+                          className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-semibold focus:border-[#14532d] focus:outline-none"
+                        >
+                          <option value="shop">
+                            {lang === 'bn' ? 'পুরো দোকান' : 'Entire Shop'}
+                          </option>
+                          <option value="product" disabled={selectedShop.items.length === 0}>
+                            {lang === 'bn' ? 'নির্দিষ্ট পণ্য' : 'Specific Product'}
+                          </option>
+                        </select>
+                      </div>
+
+                      {offerScopeType === 'product' && (
+                        <div className="sm:col-span-2">
+                          <label className="mb-1 block text-xs font-semibold text-stone-700">
+                            {lang === 'bn' ? 'পণ্য নির্বাচন করুন' : 'Select Product'}
+                          </label>
+                          <select
+                            value={offerProductId}
+                            onChange={(e) => setOfferProductId(e.target.value)}
+                            className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-semibold focus:border-[#14532d] focus:outline-none"
+                          >
+                            {selectedShop.items.map((item) => (
+                              <option key={item.id} value={item.id}>
+                                {item.name} (₹{item.price})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'ছাড়ের ধরন' : 'Discount Type'}
+                        </label>
+                        <select
+                          value={offerDiscountType}
+                          onChange={(e) =>
+                            setOfferDiscountType(e.target.value as OfferDiscountType)
+                          }
+                          className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-semibold focus:border-[#14532d] focus:outline-none"
+                        >
+                          <option value="percent">% Percentage</option>
+                          <option value="flat">₹ Flat Amount</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {offerDiscountType === 'percent' ? 'Discount (%)' : 'Discount (₹)'}
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={offerDiscountValue}
+                          onChange={(e) => setOfferDiscountValue(e.target.value)}
+                          className="font-mono-nums min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'সর্বোচ্চ ছাড় (₹)' : 'Max Cap (₹ opt)'}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={offerMaxDiscount}
+                          onChange={(e) => setOfferMaxDiscount(e.target.value)}
+                          placeholder="e.g., 100"
+                          className="font-mono-nums min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'সর্বনিম্ন অর্ডার (₹)' : 'Min Order (₹ opt)'}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={offerMinOrder}
+                          onChange={(e) => setOfferMinOrder(e.target.value)}
+                          placeholder="e.g., 199"
+                          className="font-mono-nums min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'শুরু (IST)' : 'Starts (IST)'}
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={offerStartsAt}
+                          onChange={(e) => setOfferStartsAt(e.target.value)}
+                          className="font-mono-nums min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'শেষ (IST)' : 'Ends (IST)'}
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={offerEndsAt}
+                          onChange={(e) => setOfferEndsAt(e.target.value)}
+                          className="font-mono-nums min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-2.5 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-700">
+                          {lang === 'bn' ? 'ব্যাজ টেক্সট (ঐচ্ছিক)' : 'Custom Badge (opt)'}
+                        </label>
+                        <input
+                          type="text"
+                          value={offerBadgeText}
+                          onChange={(e) => setOfferBadgeText(e.target.value)}
+                          maxLength={40}
+                          placeholder="e.g., Flash 20% Off"
+                          className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs focus:border-[#14532d] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-700 hover:bg-stone-50">
+                        <span>
+                          {uploadingOfferImg
+                            ? lang === 'bn'
+                              ? 'আপলোড হচ্ছে...'
+                              : 'Uploading...'
+                            : offerImageUrl
+                              ? lang === 'bn'
+                                ? 'ব্যানার বদলান'
+                                : 'Replace Offer Image'
+                              : lang === 'bn'
+                                ? 'অফার ব্যানার (ঐচ্ছিক)'
+                                : 'Upload Offer Image (opt)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="hidden"
+                          disabled={uploadingOfferImg}
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!f || !currentUser) return;
+                            setUploadingOfferImg(true);
+                            setOfferBanner(null);
+                            try {
+                              const prevPath = offerImageStoragePath;
+                              const res = await uploadOfferImageToStorage({
+                                file: f,
+                                ownerUid: selectedShop.ownerUid || currentUser.uid,
+                                shopId: selectedShop.id,
+                                offerId: offerDraftId,
+                                lang,
+                              });
+                              if (prevPath) {
+                                void deleteOfferImageFromStorage(prevPath);
+                              }
+                              setOfferImageUrl(res.url);
+                              setOfferImageStoragePath(res.storagePath);
+                            } catch (err) {
+                              setOfferBanner({
+                                type: 'error',
+                                message: formatFirebaseErrorMessage(err, lang, 'upload'),
+                              });
+                            } finally {
+                              setUploadingOfferImg(false);
+                            }
+                          }}
+                        />
+                      </label>
+
+                      <button
+                        type="button"
+                        disabled={savingOffer || uploadingOfferImg}
+                        onClick={() => void handleCreateShopOffer()}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022] disabled:opacity-60"
+                      >
+                        <Clock className="h-3.5 w-3.5" />
+                        <span>
+                          {savingOffer
+                            ? lang === 'bn'
+                              ? 'সেভ হচ্ছে...'
+                              : 'Saving...'
+                            : lang === 'bn'
+                              ? 'অফার প্রকাশ করুন'
+                              : 'Publish Timed Offer'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {offerBanner && (
+                      <div
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                          offerBanner.type === 'success'
+                            ? 'border-[#14532d]/20 bg-[#eef6f1] text-[#14532d]'
+                            : 'border-red-200 bg-red-50 text-red-700'
+                        }`}
+                      >
+                        {offerBanner.message}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {shopOffers.length === 0 ? (
+                  <p className="text-xs text-stone-500">
+                    {lang === 'bn'
+                      ? 'এই দোকানের কোনো সময়-সীমিত অফার নেই।'
+                      : 'No timed offers created for this shop yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {shopOffers.map((of) => {
+                      const st = getOfferTimingState(of);
+                      return (
+                        <div
+                          key={of.id}
+                          className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white p-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                              <span
+                                className={
+                                  st.status === 'active'
+                                    ? 'text-[#14532d]'
+                                    : st.status === 'expired'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
+                                }
+                              >
+                                {st.status.toUpperCase()}
+                              </span>
+                              <span className="text-[#15803d]">
+                                {formatOfferDiscountBadge(of, lang)}
+                              </span>
+                              {st.status === 'active' && (
+                                <span className="font-mono-nums text-stone-600">
+                                  · {formatCountdown(st.remainingMs, lang)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 truncate text-sm font-bold text-stone-900">
+                              {lang === 'bn' && of.titleBn ? of.titleBn : of.title}
+                              {of.productName ? ` · ${of.productName}` : ''}
+                            </p>
+                            <p className="text-[11px] text-stone-500">
+                              {formatIstDateTime(of.startsAt, lang)} →{' '}
+                              {formatIstDateTime(of.endsAt, lang)}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void toggleOfferEnabledInFirestore(
+                                  of.id,
+                                  !of.enabled
+                                )
+                              }
+                              className="min-h-[34px] rounded-lg border border-stone-300 bg-white px-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                            >
+                              {of.enabled
+                                ? lang === 'bn'
+                                  ? 'বিরতি দিন'
+                                  : 'Pause'
+                                : lang === 'bn'
+                                  ? 'চালু করুন'
+                                  : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onRequestConfirm({
+                                  message: `Delete offer "${of.title}"?`,
+                                  danger: true,
+                                  onConfirm: async () => {
+                                    await deleteOfferInFirestore(of.id);
+                                    if (of.imageStoragePath) {
+                                      void deleteOfferImageFromStorage(
+                                        of.imageStoragePath
+                                      );
+                                    }
+                                  },
+                                })
+                              }
+                              className="inline-flex min-h-[34px] items-center rounded-lg border border-red-200 bg-red-50 px-2.5 text-red-700 hover:bg-red-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </div>
           )}
         </>
+      )}
+
+      {/* Read-Only Admin Ownership Audit (shows shops owned by other verified accounts without allowing admin PIN/secret bypass) */}
+      {isAdmin && otherOwnedShops.length > 0 && (
+        <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5">
+          <div className="flex items-start gap-2.5">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-800">
+              <ShieldCheck className="h-4 w-4" />
+            </span>
+            <div>
+              <h3 className="font-display text-sm font-bold text-stone-900">
+                {tr.adminOwnershipAuditTitle}
+              </h3>
+              <p className="mt-0.5 text-xs text-stone-600">
+                {tr.adminOwnershipAuditSub}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3 space-y-2">
+            {otherOwnedShops.map((s) => {
+              const ownerEmail =
+                s.ownerEmail ||
+                (s.ownerUid && adminOwnerEmailByUid[s.ownerUid]) ||
+                '';
+              return (
+                <div
+                  key={s.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-[#f5f8f6] px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-stone-900">{s.name}</p>
+                    <p className="text-[11px] text-stone-600">
+                      {s.areaName && s.districtName
+                        ? `${s.areaName}, ${s.districtName}`
+                        : s.category}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="font-semibold text-[#14532d]">
+                      {tr.adminOwnerLabel}:{' '}
+                      {ownerEmail || 'Verified Account'}
+                    </p>
+                    <p className="font-mono-nums text-[10px] text-stone-500">
+                      UID: {s.ownerUid}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
     </div>
   );

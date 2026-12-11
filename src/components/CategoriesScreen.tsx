@@ -1,22 +1,28 @@
 import { useMemo, useState } from 'react';
-import { Grid2x2, MapPin, Search, X } from 'lucide-react';
+import { Globe, Grid2x2, MapPin, Search, X } from 'lucide-react';
 import { CATEGORIES, SHOP_CATEGORY_IMAGES } from '../config/appConfig';
 import { getTranslator, translateCategory } from '../i18n/translations';
 import {
+  CartByShop,
   Category,
+  FavoriteItem,
   Language,
   MarketplaceCategory,
+  Offer,
   ProductItem,
   RadiusMetersOption,
+  Review,
   ServiceArea,
   ServiceDistrict,
   Shop,
   UserSelectedLocation,
 } from '../types/parchi';
 import {
+  computeShopSortDistanceMeters,
   doesShopMatchLocation,
   isShopVisibleToCustomers,
 } from '../utils/helpers';
+import { GeoCoords } from '../utils/locationDetect';
 import {
   AreaSelectorControl,
   formatSelectedLocationLabel,
@@ -27,6 +33,7 @@ import { ShopCard } from './ShopCard';
 interface CategoriesScreenProps {
   lang: Language;
   shops: Shop[];
+  allVisibleShops?: Shop[];
   marketplaceProducts: ProductItem[];
   customCategories: MarketplaceCategory[];
   selectedCategory: Category;
@@ -34,8 +41,20 @@ interface CategoriesScreenProps {
   districts: ServiceDistrict[];
   areas: ServiceArea[];
   selectedLocation: UserSelectedLocation;
-  activeShopId: string | null;
-  cart: Record<string, number>;
+  userCoords?: GeoCoords | null;
+  onCoordsDetected?: (coords: GeoCoords) => void;
+  reviews?: Review[];
+  offers?: Offer[];
+  favorites?: FavoriteItem[];
+  onToggleFavorite?: (input: {
+    targetType: 'shop' | 'product';
+    shopId: string;
+    productId?: string;
+    title: string;
+    subtitle?: string;
+    imageUrl?: string;
+  }) => void;
+  cartByShop: CartByShop;
   onSelectLocation: (next: UserSelectedLocation) => void;
   onSelectCategory: (cat: Category) => void;
   onOpenShop: (shopId: string) => void;
@@ -47,6 +66,7 @@ interface CategoriesScreenProps {
 export function CategoriesScreen({
   lang,
   shops,
+  allVisibleShops,
   marketplaceProducts,
   customCategories,
   selectedCategory,
@@ -54,8 +74,13 @@ export function CategoriesScreen({
   districts,
   areas,
   selectedLocation,
-  activeShopId,
-  cart,
+  userCoords,
+  onCoordsDetected,
+  reviews = [],
+  offers = [],
+  favorites = [],
+  onToggleFavorite,
+  cartByShop,
   onSelectLocation,
   onSelectCategory,
   onOpenShop,
@@ -75,18 +100,68 @@ export function CategoriesScreen({
     lang
   );
 
-  const nearbyShops = useMemo(
-    () =>
-      shops
-        .filter(
-          (s) =>
-            doesShopMatchLocation(s, selectedLocation) &&
-            Number(s.distanceMeters) <= radiusMeters &&
-            isShopVisibleToCustomers(s)
-        )
-        .sort((a, b) => a.distanceMeters - b.distanceMeters),
-    [shops, selectedLocation, radiusMeters]
+  const shopDistanceMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of shops) {
+      map.set(
+        s.id,
+        computeShopSortDistanceMeters(s, areas, selectedLocation, userCoords)
+      );
+    }
+    return map;
+  }, [shops, areas, selectedLocation, userCoords]);
+
+  const nearbyShops = useMemo(() => {
+    const bypassRadius = selectedLocation.districtId === 'all';
+    return shops
+      .filter(
+        (s) =>
+          doesShopMatchLocation(s, selectedLocation) &&
+          (bypassRadius || Number(s.distanceMeters) <= radiusMeters) &&
+          isShopVisibleToCustomers(s)
+      )
+      .sort((a, b) => {
+        const distA = shopDistanceMap.get(a.id) ?? Number(a.distanceMeters || 0);
+        const distB = shopDistanceMap.get(b.id) ?? Number(b.distanceMeters || 0);
+        return distA - distB;
+      });
+  }, [shops, selectedLocation, radiusMeters, shopDistanceMap]);
+
+  const allCustomerShops = useMemo(
+    () => allVisibleShops || shops.filter(isShopVisibleToCustomers),
+    [allVisibleShops, shops]
   );
+
+  const activeDistrictQuickSwitches = useMemo(() => {
+    const counts = new Map<string, { id: string; name: string; count: number }>();
+    for (const s of allCustomerShops) {
+      if (!s.districtId) continue;
+      if (
+        s.districtId === selectedLocation.districtId &&
+        selectedLocation.areaId === 'all'
+      ) {
+        continue;
+      }
+      const distObj = districts.find((d) => d.id === s.districtId);
+      const name =
+        lang === 'bn' && distObj?.nameBn
+          ? distObj.nameBn
+          : distObj?.name || s.districtName || s.districtId;
+      const existing = counts.get(s.districtId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(s.districtId, { id: s.districtId, name, count: 1 });
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+  }, [
+    allCustomerShops,
+    districts,
+    lang,
+    selectedLocation.districtId,
+    selectedLocation.areaId,
+  ]);
 
   const nearbyById = useMemo(() => {
     const map = new Map<string, Shop>();
@@ -169,6 +244,7 @@ export function CategoriesScreen({
             areas={areas}
             selectedLocation={selectedLocation}
             onSelectLocation={onSelectLocation}
+            onCoordsDetected={onCoordsDetected}
             externalOpen={areaModalOpen}
             onExternalOpenChange={setAreaModalOpen}
             compact
@@ -237,6 +313,7 @@ export function CategoriesScreen({
                     <img
                       src={thumb}
                       alt={translateCategory(lang, cat)}
+                      referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
                     />
                   ) : (
@@ -313,6 +390,11 @@ export function CategoriesScreen({
                 key={shop.id}
                 lang={lang}
                 shop={shop}
+                displayDistanceMeters={shopDistanceMap.get(shop.id)}
+                reviews={reviews}
+                offers={offers}
+                favorites={favorites}
+                onToggleFavorite={onToggleFavorite}
                 onOpenShop={onOpenShop}
               />
             ))}
@@ -342,14 +424,54 @@ export function CategoriesScreen({
             <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-stone-600 sm:text-sm">
               {tr.noShopsInSelectedAreaGuide}
             </p>
-            <button
-              type="button"
-              onClick={() => setAreaModalOpen(true)}
-              className="mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
-            >
-              <MapPin className="h-3.5 w-3.5" />
-              <span>{tr.changeAreaBtn}</span>
-            </button>
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
+              {allCustomerShops.length > 0 && selectedLocation.districtId !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSelectLocation({
+                      districtId: 'all',
+                      districtName: 'All Districts',
+                      areaId: 'all',
+                      areaName: 'All Areas',
+                    })
+                  }
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#14532d] px-4 text-xs font-bold text-white hover:bg-[#0f4022]"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>{tr.viewAllLocationsBtn(allCustomerShops.length)}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setAreaModalOpen(true)}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#14532d] bg-white px-4 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                <span>{tr.changeAreaBtn}</span>
+              </button>
+            </div>
+            {activeDistrictQuickSwitches.length > 0 && (
+              <div className="mt-4 flex flex-wrap justify-center gap-2 border-t border-stone-100 pt-3">
+                {activeDistrictQuickSwitches.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() =>
+                      onSelectLocation({
+                        districtId: d.id,
+                        districtName: d.name,
+                        areaId: 'all',
+                        areaName: 'All areas',
+                      })
+                    }
+                    className="rounded-xl border border-[#14532d]/25 bg-[#eef6f1] px-3 py-1.5 text-xs font-bold text-[#14532d] hover:bg-[#dfeee4]"
+                  >
+                    {d.name} ({d.count})
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ) : matchingProducts.length === 0 ? (
           <div className="rounded-2xl border border-stone-200 bg-white p-8 text-center text-sm text-stone-600">
@@ -365,10 +487,7 @@ export function CategoriesScreen({
               const parent = item.shopId
                 ? nearbyById.get(item.shopId)
                 : undefined;
-              const qty =
-                parent && activeShopId === parent.id
-                  ? cart[item.id] || 0
-                  : 0;
+              const qty = parent ? cartByShop[parent.id]?.[item.id] || 0 : 0;
               return (
                 <ProductCard
                   key={`cat-${item.shopId}-${item.id}`}
@@ -377,6 +496,10 @@ export function CategoriesScreen({
                   shop={parent}
                   qty={qty}
                   showShopName
+                  reviews={reviews}
+                  offers={offers}
+                  favorites={favorites}
+                  onToggleFavorite={onToggleFavorite}
                   onInspect={onInspectProduct}
                   onUpdateQty={onUpdateQty}
                   onBuyNow={onBuyNow}

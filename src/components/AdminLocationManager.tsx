@@ -61,7 +61,11 @@ export function AdminLocationManager({
   );
   const [areaName, setAreaName] = useState('');
   const [areaNameBn, setAreaNameBn] = useState('');
+  const [areaBlockName, setAreaBlockName] = useState('');
+  const [areaType, setAreaType] = useState<'village' | 'town' | 'area'>('village');
   const [areaPincode, setAreaPincode] = useState('');
+  const [areaLat, setAreaLat] = useState('');
+  const [areaLng, setAreaLng] = useState('');
 
   // Legacy shop assignment inline state
   const [legacyAssign, setLegacyAssign] = useState<
@@ -183,6 +187,18 @@ export function AdminLocationManager({
   async function handleAddArea() {
     const clean = areaName.trim();
     if (!clean || !selectedDistrict) return;
+    const parsedLat = areaLat.trim() ? Number(areaLat) : undefined;
+    const parsedLng = areaLng.trim() ? Number(areaLng) : undefined;
+    const hasCoords =
+      typeof parsedLat === 'number' &&
+      typeof parsedLng === 'number' &&
+      Number.isFinite(parsedLat) &&
+      Number.isFinite(parsedLng) &&
+      parsedLat >= -90 &&
+      parsedLat <= 90 &&
+      parsedLng >= -180 &&
+      parsedLng <= 180;
+
     setBusy(true);
     setBanner(null);
     try {
@@ -190,21 +206,27 @@ export function AdminLocationManager({
         id: `${selectedDistrict.id}-${clean.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
         districtId: selectedDistrict.id,
         districtName: selectedDistrict.name,
+        blockName: areaBlockName.trim() || undefined,
+        areaType,
         name: clean,
         nameBn: areaNameBn.trim(),
         pincode: areaPincode.replace(/\D/g, '').slice(0, 6),
+        ...(hasCoords ? { lat: parsedLat, lng: parsedLng } : {}),
         enabled: true,
         sortOrder: areasInSelectedDist.length + 1,
       });
       setAreaName('');
       setAreaNameBn('');
+      setAreaBlockName('');
       setAreaPincode('');
+      setAreaLat('');
+      setAreaLng('');
       setBanner({
         type: 'success',
         message:
           lang === 'bn'
             ? `এলাকা "${clean}" (${selectedDistrict.name}) যোগ করা হয়েছে।`
-            : `Added area "${clean}" under ${selectedDistrict.name}.`,
+            : `Added ${areaType} "${clean}" under ${selectedDistrict.name}.`,
       });
     } catch (err) {
       setBanner({
@@ -587,6 +609,27 @@ export function AdminLocationManager({
             />
             <input
               type="text"
+              value={areaBlockName}
+              onChange={(e) => setAreaBlockName(e.target.value)}
+              placeholder="Block Name (e.g., Kandi)"
+              className="min-h-[40px] rounded-xl border border-stone-300 px-3 text-xs focus:border-[#14532d] focus:outline-none"
+            />
+            <select
+              aria-label="Area Type"
+              value={areaType}
+              onChange={(e) =>
+                setAreaType(e.target.value as 'village' | 'town' | 'area')
+              }
+              className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-semibold text-stone-800 focus:border-[#14532d] focus:outline-none"
+            >
+              <option value="village">Village</option>
+              <option value="town">Town</option>
+              <option value="area">Local Area</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <input
+              type="text"
               inputMode="numeric"
               maxLength={6}
               value={areaPincode}
@@ -594,6 +637,22 @@ export function AdminLocationManager({
                 setAreaPincode(e.target.value.replace(/\D/g, '').slice(0, 6))
               }
               placeholder="PIN Code (optional)"
+              className="font-mono-nums min-h-[40px] rounded-xl border border-stone-300 px-3 text-xs focus:border-[#14532d] focus:outline-none"
+            />
+            <input
+              type="number"
+              step="any"
+              value={areaLat}
+              onChange={(e) => setAreaLat(e.target.value)}
+              placeholder="Lat (opt e.g. 23.95)"
+              className="font-mono-nums min-h-[40px] rounded-xl border border-stone-300 px-3 text-xs focus:border-[#14532d] focus:outline-none"
+            />
+            <input
+              type="number"
+              step="any"
+              value={areaLng}
+              onChange={(e) => setAreaLng(e.target.value)}
+              placeholder="Lng (opt e.g. 88.03)"
               className="font-mono-nums min-h-[40px] rounded-xl border border-stone-300 px-3 text-xs focus:border-[#14532d] focus:outline-none"
             />
             <button
@@ -627,11 +686,18 @@ export function AdminLocationManager({
                         </span>
                       ) : null}
                     </p>
-                    {area.pincode && (
-                      <p className="font-mono-nums text-[11px] text-stone-500">
-                        PIN {area.pincode}
-                      </p>
-                    )}
+                    <p className="font-mono-nums text-[11px] text-stone-500">
+                      {[
+                        area.areaType || 'area',
+                        area.blockName ? `Block: ${area.blockName}` : '',
+                        area.pincode ? `PIN ${area.pincode}` : '',
+                        typeof area.lat === 'number' && typeof area.lng === 'number'
+                          ? `${area.lat.toFixed(3)}, ${area.lng.toFixed(3)}`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
                   </div>
 
                   <div className="flex items-center gap-1.5">

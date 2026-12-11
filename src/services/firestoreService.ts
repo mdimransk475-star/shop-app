@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   increment,
   limit,
@@ -21,10 +22,12 @@ import {
 import {
   DEFAULT_AREAS,
   DEFAULT_DISTRICTS,
+  EMAILJS_CONFIG,
 } from '../config/appConfig';
 import {
   APP_ADMIN_EMAIL,
   auth,
+  checkIsAdminUser,
   db,
   handleFirestoreError,
   OperationType,
@@ -33,8 +36,13 @@ import {
   AppUserProfile,
   HomepageConfig,
   MarketplaceCategory,
+  OrderChannel,
+  OrderGroupRecord,
+  OrderGroupSubOrderSummary,
+  OrderMode,
   OrderRecord,
   OrderStatus,
+  OwnershipTransfer,
   ProductItem,
   ServiceArea,
   ServiceDistrict,
@@ -44,8 +52,21 @@ import {
   UserRole,
   UserSelectedLocation,
 } from '../types/parchi';
-import { getProductImages, syncProductImageFields } from '../utils/helpers';
+import {
+  generateUniqueOrderId,
+  getProductImages,
+  isEmailJsConfigured,
+  syncProductImageFields,
+} from '../utils/helpers';
 import { normalizeHomepageConfig } from '../utils/homepageConfig';
+import {
+  createHashedOtpRecord,
+  createHashedPinRecord,
+  generateNumericOtp,
+  maskEmailAddress,
+  verifyOtpAgainstHashRecord,
+  verifyPinAgainstHashRecord,
+} from '../utils/pinCrypto';
 
 const MAX_IMAGE_LEN = 200000;
 const VALID_CATEGORIES: ShopCategory[] = [
@@ -148,6 +169,7 @@ function mapDocToProduct(
 function mapDocToOrder(docId: string, data: Record<string, unknown>): OrderRecord {
   return {
     orderId: String(data.orderId || docId),
+    ...(data.parentOrderId ? { parentOrderId: String(data.parentOrderId) } : {}),
     timestamp: String(data.timestamp || ''),
     channel: (data.channel as OrderRecord['channel']) || 'whatsapp',
     shopId: String(data.shopId || ''),
@@ -162,10 +184,22 @@ function mapDocToOrder(docId: string, data: Record<string, unknown>): OrderRecor
       ? (data.items as OrderRecord['items'])
       : [],
     customParchi: String(data.customParchi || ''),
+    discountTotal:
+      typeof data.discountTotal === 'number' ? data.discountTotal : 0,
+    appliedOfferIds: Array.isArray(data.appliedOfferIds)
+      ? (data.appliedOfferIds as string[])
+      : [],
     total: Number(data.total || 0),
     totalDisplay: String(data.totalDisplay || ''),
     fullSlip: String(data.fullSlip || ''),
     status: normalizeOrderStatus(data.status),
+    cancelledBy:
+      data.cancelledBy === 'customer' ||
+      data.cancelledBy === 'shopkeeper' ||
+      data.cancelledBy === 'admin'
+        ? data.cancelledBy
+        : '',
+    cancellationReason: String(data.cancellationReason || ''),
     statusUpdatedAt: String(
       data.statusUpdatedAt || timestampToIso(data.updatedAt) || data.timestamp || ''
     ),
@@ -176,6 +210,20 @@ function mapDocToOrder(docId: string, data: Record<string, unknown>): OrderRecor
 function buildShopPayload(shop: Shop, ownerUid: string, itemCount: number) {
   const districtId = sanitizeId(shop.districtId || '', '');
   const areaId = sanitizeId(shop.areaId || '', '');
+  const optionalGeo: Record<string, unknown> = {};
+  if (typeof shop.lat === 'number' && Number.isFinite(shop.lat) && shop.lat >= -90 && shop.lat <= 90) {
+    optionalGeo.lat = shop.lat;
+  }
+  if (typeof shop.lng === 'number' && Number.isFinite(shop.lng) && shop.lng >= -180 && shop.lng <= 180) {
+    optionalGeo.lng = shop.lng;
+  }
+  const resolvedOwnerEmail = String(
+    shop.ownerEmail ||
+      (auth.currentUser?.uid === ownerUid ? auth.currentUser.email || '' : '')
+  )
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
   return {
     id: sanitizeId(shop.id, 'shop'),
     name: String(shop.name || '').trim().slice(0, 120) || 'Village Shop',
@@ -188,15 +236,24 @@ function buildShopPayload(shop: Shop, ownerUid: string, itemCount: number) {
     ...(shop.districtName
       ? { districtName: String(shop.districtName).trim().slice(0, 80) }
       : {}),
+    ...(shop.blockName !== undefined
+      ? { blockName: String(shop.blockName || '').trim().slice(0, 80) }
+      : {}),
     ...(areaId ? { areaId } : {}),
     ...(shop.areaName
       ? { areaName: String(shop.areaName).trim().slice(0, 80) }
       : {}),
+    ...(shop.villageName !== undefined
+      ? { villageName: String(shop.villageName || '').trim().slice(0, 80) }
+      : {}),
+    ...optionalGeo,
     landmark: String(shop.landmark || '').trim().slice(0, 160),
     deliveryInfo: String(shop.deliveryInfo || '').trim().slice(0, 120),
     whatsapp: String(shop.whatsapp || '').replace(/\D/g, '').slice(0, 12),
     email: String(shop.email || '').trim().slice(0, 120),
     ownerUid,
+    ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+    createdByUid: sanitizeId(shop.createdByUid || ownerUid, ownerUid),
     itemCount: Math.max(0, Math.min(5000, Math.round(itemCount))),
     isOpen: shop.isOpen !== false,
     isFeatured: Boolean(shop.isFeatured),
@@ -251,13 +308,19 @@ function mapDocToShop(docId: string, data: Record<string, unknown>): Shop {
     distanceMeters: Number(data.distanceMeters || 300),
     districtId: data.districtId ? String(data.districtId) : '',
     districtName: data.districtName ? String(data.districtName) : '',
+    blockName: data.blockName ? String(data.blockName) : '',
     areaId: data.areaId ? String(data.areaId) : '',
     areaName: data.areaName ? String(data.areaName) : '',
+    villageName: data.villageName ? String(data.villageName) : '',
+    lat: typeof data.lat === 'number' ? data.lat : undefined,
+    lng: typeof data.lng === 'number' ? data.lng : undefined,
     landmark: String(data.landmark || ''),
     deliveryInfo: String(data.deliveryInfo || ''),
     whatsapp: String(data.whatsapp || ''),
     email: String(data.email || ''),
     ownerUid: String(data.ownerUid || ''),
+    ownerEmail: data.ownerEmail ? String(data.ownerEmail) : '',
+    createdByUid: data.createdByUid ? String(data.createdByUid) : '',
     itemCount: Number(data.itemCount || 0),
     isOpen: data.isOpen !== false,
     isFeatured: Boolean(data.isFeatured),
@@ -378,7 +441,7 @@ export function subscribeAllMarketplaceProducts(
   onError?: (err: Error) => void
 ): Unsubscribe {
   const path = 'products(collectionGroup)';
-  const q = query(collectionGroup(db, 'products'), limit(150));
+  const q = query(collectionGroup(db, 'products'), limit(300));
 
   return onSnapshot(
     q,
@@ -444,10 +507,15 @@ export function subscribeCustomerOrders(
   onData: (orders: OrderRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
+  const cleanUid = String(customerUid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
   const path = 'orders';
   const q = query(
     collection(db, path),
-    where('customerUid', '==', customerUid),
+    where('customerUid', '==', cleanUid),
     limit(100)
   );
 
@@ -456,6 +524,7 @@ export function subscribeCustomerOrders(
     (snapshot) => {
       const orders = snapshot.docs
         .map((d) => mapDocToOrder(d.id, d.data()))
+        .filter((o) => o.customerUid === cleanUid)
         .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
       onData(orders);
     },
@@ -506,6 +575,12 @@ export async function createShopInFirestore(
   const shopId = sanitizeId(shop.id, `shop-${Date.now().toString(36)}`);
   const path = `shops/${shopId}`;
   try {
+    const cleanPin = String(pin || '').trim();
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      throw new Error('Shopkeeper PIN must be 4 to 8 digits.');
+    }
+    const hashedPin = await createHashedPinRecord(cleanPin);
+
     const batch = writeBatch(db);
     const shopRef = doc(db, 'shops', shopId);
     const secretRef = doc(db, 'shops', shopId, 'secrets', 'pin');
@@ -523,7 +598,7 @@ export async function createShopInFirestore(
     });
 
     batch.set(secretRef, {
-      pin: String(pin).trim().slice(0, 8),
+      ...hashedPin,
       ownerUid,
       updatedAt: serverTimestamp(),
     });
@@ -558,6 +633,13 @@ export async function updateShopDetailsInFirestore(
     const shopRef = doc(db, 'shops', shop.id);
     const cleanDistrictId = sanitizeId(shop.districtId || '', '');
     const cleanAreaId = sanitizeId(shop.areaId || '', '');
+    const resolvedOwnerEmail = String(
+      shop.ownerEmail ||
+        (auth.currentUser?.uid === shop.ownerUid ? auth.currentUser?.email || '' : '')
+    )
+      .trim()
+      .toLowerCase()
+      .slice(0, 160);
     batch.update(shopRef, {
       name: String(shop.name || '').trim().slice(0, 120),
       category: normalizeCategory(shop.category),
@@ -573,10 +655,26 @@ export async function updateShopDetailsInFirestore(
             areaName: String(shop.areaName).trim().slice(0, 80),
           }
         : {}),
+      ...(shop.blockName !== undefined
+        ? { blockName: String(shop.blockName || '').trim().slice(0, 80) }
+        : {}),
+      ...(shop.villageName !== undefined
+        ? { villageName: String(shop.villageName || '').trim().slice(0, 80) }
+        : {}),
+      ...(typeof shop.lat === 'number' && Number.isFinite(shop.lat) && shop.lat >= -90 && shop.lat <= 90
+        ? { lat: shop.lat }
+        : {}),
+      ...(typeof shop.lng === 'number' && Number.isFinite(shop.lng) && shop.lng >= -180 && shop.lng <= 180
+        ? { lng: shop.lng }
+        : {}),
       landmark: String(shop.landmark || '').trim().slice(0, 160),
       deliveryInfo: String(shop.deliveryInfo || '').trim().slice(0, 120),
       whatsapp: String(shop.whatsapp || '').replace(/\D/g, '').slice(0, 12),
       email: String(shop.email || '').trim().slice(0, 120),
+      ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+      ...(!shop.createdByUid && shop.ownerUid
+        ? { createdByUid: sanitizeId(shop.ownerUid, shop.ownerUid) }
+        : {}),
       isOpen: shop.isOpen !== false,
       description: String(shop.description || '').trim().slice(0, 400),
       bannerUrl: String(shop.photoUrl || shop.bannerUrl || '').trim().slice(0, MAX_IMAGE_LEN),
@@ -588,18 +686,15 @@ export async function updateShopDetailsInFirestore(
     if (newPin && /^\d{4,8}$/.test(newPin)) {
       const secretRef = doc(db, 'shops', shop.id, 'secrets', 'pin');
       const existingSecret = await getDoc(secretRef);
-      if (existingSecret.exists()) {
-        batch.update(secretRef, {
-          pin: newPin,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(secretRef, {
-          pin: newPin,
-          ownerUid: shop.ownerUid || auth.currentUser?.uid || '',
-          updatedAt: serverTimestamp(),
-        });
-      }
+      const hashedPin = await createHashedPinRecord(newPin);
+      const targetOwnerUid = existingSecret.exists()
+        ? String(existingSecret.data()?.ownerUid || shop.ownerUid || auth.currentUser?.uid || '')
+        : String(shop.ownerUid || auth.currentUser?.uid || '');
+      batch.set(secretRef, {
+        ...hashedPin,
+        ownerUid: targetOwnerUid,
+        updatedAt: serverTimestamp(),
+      });
     }
 
     await batch.commit();
@@ -636,14 +731,836 @@ export async function verifyShopPinInFirestore(
   shopId: string,
   enteredPin: string
 ): Promise<boolean> {
+  const cleanEntered = String(enteredPin || '').trim();
+  if (!cleanEntered) return false;
   const path = `shops/${shopId}/secrets/pin`;
   try {
-    const snap = await getDoc(doc(db, 'shops', shopId, 'secrets', 'pin'));
+    const secretRef = doc(db, 'shops', shopId, 'secrets', 'pin');
+    const snap = await getDocFromServer(secretRef);
     if (!snap.exists()) return false;
-    return String(snap.data()?.pin || '') === enteredPin.trim();
+    const data = snap.data();
+
+    if (typeof data?.pinHash === 'string' && typeof data?.pinSalt === 'string') {
+      return await verifyPinAgainstHashRecord(
+        cleanEntered,
+        data.pinHash,
+        data.pinSalt
+      );
+    }
+
+    if (typeof data?.pin === 'string' && data.pin.length > 0) {
+      const matched = String(data.pin) === cleanEntered;
+      if (
+        matched &&
+        auth.currentUser?.uid &&
+        auth.currentUser.emailVerified &&
+        auth.currentUser.uid === data.ownerUid
+      ) {
+        try {
+          const hashedPin = await createHashedPinRecord(cleanEntered);
+          await setDoc(secretRef, {
+            ...hashedPin,
+            ownerUid: String(data.ownerUid),
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Non-fatal: keep unlock successful even if background hash upgrade fails
+        }
+      }
+      return matched;
+    }
+
+    return false;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export type PinResetErrorCode =
+  | 'auth-required'
+  | 'email-unverified'
+  | 'not-owner'
+  | 'email-mismatch'
+  | 'shop-not-found'
+  | 'cooldown'
+  | 'no-challenge'
+  | 'invalid-state'
+  | 'expired'
+  | 'too-many-attempts'
+  | 'invalid-otp'
+  | 'invalid-pin';
+
+export class PinResetError extends Error {
+  code: PinResetErrorCode;
+  constructor(code: PinResetErrorCode, message: string) {
+    super(message);
+    this.name = 'PinResetError';
+    this.code = code;
+  }
+}
+
+const PIN_RESET_TTL_MS = 10 * 60 * 1000;
+const PIN_RESET_COOLDOWN_MS = 25 * 1000;
+const PIN_RESET_MAX_ATTEMPTS = 5;
+
+function getPinOtpNotificationId(shopId: string): string {
+  return `pin_otp_${sanitizeId(shopId, 'shop')}`.slice(0, 128);
+}
+
+async function deletePinOtpNotificationBestEffort(
+  uid: string,
+  shopId: string
+): Promise<void> {
+  try {
+    await deleteDoc(
+      doc(db, 'users', uid, 'notifications', getPinOtpNotificationId(shopId))
+    );
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export async function requestShopPinResetOtpInFirestore(
+  shopId: string,
+  enteredOwnerEmail: string
+): Promise<{
+  maskedEmail: string;
+  expiresAtMs: number;
+  deliveredViaEmail: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new PinResetError(
+      'auth-required',
+      'Please sign in with the shop owner account first.'
+    );
+  }
+  if (!user.emailVerified || !user.email) {
+    throw new PinResetError(
+      'email-unverified',
+      'Your account email must be verified before resetting the Shop PIN.'
+    );
+  }
+
+  const shopSnap = await getDocFromServer(doc(db, 'shops', shopId));
+  if (!shopSnap.exists()) {
+    throw new PinResetError('shop-not-found', 'Shop record was not found.');
+  }
+  const shopData = shopSnap.data();
+  if (String(shopData?.ownerUid || '') !== user.uid) {
+    throw new PinResetError(
+      'not-owner',
+      'Only the verified owner of this shop can reset its PIN.'
+    );
+  }
+
+  const registeredEmail = user.email.trim().toLowerCase();
+  const submittedEmail = String(enteredOwnerEmail || '').trim().toLowerCase();
+  if (!submittedEmail || submittedEmail !== registeredEmail) {
+    throw new PinResetError(
+      'email-mismatch',
+      'Entered email does not match this shop owner account.'
+    );
+  }
+
+  const pinResetRef = doc(db, 'shops', shopId, 'secrets', 'pin_reset');
+  const existingReset = await getDocFromServer(pinResetRef);
+  if (existingReset.exists()) {
+    const existingData = existingReset.data();
+    const createdAtTs = existingData?.createdAt;
+    if (
+      createdAtTs instanceof Timestamp &&
+      Date.now() - createdAtTs.toMillis() < PIN_RESET_COOLDOWN_MS
+    ) {
+      throw new PinResetError(
+        'cooldown',
+        'Please wait a few seconds before requesting another OTP.'
+      );
+    }
+    await deleteDoc(pinResetRef);
+  }
+
+  const otp = generateNumericOtp(6);
+  const { otpHash, otpSalt } = await createHashedOtpRecord(otp);
+  const expiresAtMs = Date.now() + PIN_RESET_TTL_MS;
+
+  await setDoc(pinResetRef, {
+    shopId,
+    ownerUid: user.uid,
+    ownerEmail: registeredEmail.slice(0, 160),
+    otpHash,
+    otpSalt,
+    attempts: 0,
+    maxAttempts: PIN_RESET_MAX_ATTEMPTS,
+    status: 'pending',
+    expiresAt: Timestamp.fromMillis(expiresAtMs),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const shopName = String(shopData?.name || 'Your Shop').slice(0, 80);
+  let deliveredViaEmail = false;
+
+  if (
+    isEmailJsConfigured() &&
+    typeof window !== 'undefined' &&
+    window.emailjs
+  ) {
+    try {
+      window.emailjs.init({ publicKey: EMAILJS_CONFIG.publicKey });
+      await window.emailjs.send(
+        EMAILJS_CONFIG.serviceId,
+        EMAILJS_CONFIG.templateId,
+        {
+          to_email: user.email,
+          shop_name: shopName,
+          customer_name: user.displayName || 'Shop Owner',
+          order_total: `OTP: ${otp}`,
+          full_parchi_slip: `Village Parchi Shop PIN Reset OTP for ${shopName}: ${otp}. Valid for 10 minutes. Never share this code.`,
+        }
+      );
+      deliveredViaEmail = true;
+    } catch {
+      deliveredViaEmail = false;
+    }
+  }
+
+  // Also deliver to the owner's private cross-device Firebase Security Alerts inbox
+  // (readable strictly by request.auth.uid == ownerUid and auto-deleted once verified/expired)
+  const notifId = getPinOtpNotificationId(shopId);
+  await deletePinOtpNotificationBestEffort(user.uid, shopId);
+  try {
+    await setDoc(doc(db, 'users', user.uid, 'notifications', notifId), {
+      id: notifId,
+      userId: user.uid,
+      actorUid: user.uid,
+      category: 'system',
+      title: `Shop PIN Reset OTP — ${shopName}`.slice(0, 120),
+      titleBn: `দোকানের পিন রিসেট OTP — ${shopName}`.slice(0, 120),
+      message:
+        `Your 6-digit verification code for "${shopName}" is ${otp}. Valid for 10 minutes. Do not share this code.`.slice(
+          0,
+          400
+        ),
+      messageBn:
+        `"${shopName}"-এর পিন রিসেট করার ৬ সংখ্যার OTP কোড হলো ${otp}। এটি ১০ মিনিট কার্যকর থাকবে। কোডটি কারও সাথে শেয়ার করবেন না।`.slice(
+          0,
+          400
+        ),
+      targetScreen: 'shopkeeper',
+      targetEntityId: shopId,
+      isRead: false,
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal if user notifications profile isn't initialized
+  }
+
+  return {
+    maskedEmail: maskEmailAddress(user.email),
+    expiresAtMs,
+    deliveredViaEmail,
+  };
+}
+
+export async function verifyShopPinResetOtpInFirestore(
+  shopId: string,
+  enteredOtp: string
+): Promise<{
+  verified: boolean;
+  remainingAttempts?: number;
+  lockedOut?: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new PinResetError(
+      'auth-required',
+      'Please sign in with the shop owner account first.'
+    );
+  }
+  if (!user.emailVerified) {
+    throw new PinResetError(
+      'email-unverified',
+      'Your account email must be verified.'
+    );
+  }
+
+  const cleanOtp = String(enteredOtp || '').replace(/\D/g, '').trim();
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    throw new PinResetError('invalid-otp', 'Please enter the 6-digit OTP code.');
+  }
+
+  const shopSnap = await getDocFromServer(doc(db, 'shops', shopId));
+  if (!shopSnap.exists()) {
+    throw new PinResetError('shop-not-found', 'Shop record was not found.');
+  }
+  if (String(shopSnap.data()?.ownerUid || '') !== user.uid) {
+    throw new PinResetError(
+      'not-owner',
+      'Only the verified owner of this shop can verify its PIN reset OTP.'
+    );
+  }
+
+  const pinResetRef = doc(db, 'shops', shopId, 'secrets', 'pin_reset');
+  const snap = await getDocFromServer(pinResetRef);
+  if (!snap.exists()) {
+    throw new PinResetError(
+      'no-challenge',
+      'No active OTP verification request found. Please request a new OTP.'
+    );
+  }
+
+  const data = snap.data();
+  if (String(data?.ownerUid || '') !== user.uid) {
+    throw new PinResetError(
+      'not-owner',
+      'Only the verified owner of this shop can reset its PIN.'
+    );
+  }
+  if (data?.status !== 'pending') {
+    throw new PinResetError(
+      'invalid-state',
+      'This OTP has already been used or invalidated. Please request a new OTP.'
+    );
+  }
+
+  const expiresAtTs = data?.expiresAt;
+  if (!(expiresAtTs instanceof Timestamp) || expiresAtTs.toMillis() < Date.now()) {
+    await deleteDoc(pinResetRef).catch(() => {});
+    await deletePinOtpNotificationBestEffort(user.uid, shopId);
+    throw new PinResetError(
+      'expired',
+      'This OTP has expired. Please request a new verification code.'
+    );
+  }
+
+  const currentAttempts = Number(data?.attempts || 0);
+  const maxAttempts = Number(data?.maxAttempts || PIN_RESET_MAX_ATTEMPTS);
+  if (currentAttempts >= maxAttempts) {
+    await deleteDoc(pinResetRef).catch(() => {});
+    await deletePinOtpNotificationBestEffort(user.uid, shopId);
+    throw new PinResetError(
+      'too-many-attempts',
+      'Too many incorrect OTP attempts. Please request a new OTP.'
+    );
+  }
+
+  const isMatch = await verifyOtpAgainstHashRecord(
+    cleanOtp,
+    String(data?.otpHash || ''),
+    String(data?.otpSalt || '')
+  );
+
+  if (!isMatch) {
+    const nextAttempts = currentAttempts + 1;
+    if (nextAttempts >= maxAttempts) {
+      await deleteDoc(pinResetRef).catch(() => {});
+      await deletePinOtpNotificationBestEffort(user.uid, shopId);
+      return { verified: false, remainingAttempts: 0, lockedOut: true };
+    }
+    await updateDoc(pinResetRef, {
+      attempts: nextAttempts,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      verified: false,
+      remainingAttempts: maxAttempts - nextAttempts,
+      lockedOut: false,
+    };
+  }
+
+  await updateDoc(pinResetRef, {
+    status: 'verified',
+    verifiedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await deletePinOtpNotificationBestEffort(user.uid, shopId);
+
+  return { verified: true };
+}
+
+export async function completeShopPinResetInFirestore(
+  shopId: string,
+  newPin: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new PinResetError(
+      'auth-required',
+      'Please sign in with the shop owner account first.'
+    );
+  }
+  if (!user.emailVerified) {
+    throw new PinResetError(
+      'email-unverified',
+      'Your account email must be verified.'
+    );
+  }
+
+  const cleanNewPin = String(newPin || '').trim();
+  if (!/^\d{4,8}$/.test(cleanNewPin)) {
+    throw new PinResetError(
+      'invalid-pin',
+      'New Shop PIN must be 4 to 8 digits.'
+    );
+  }
+
+  const shopSnap = await getDocFromServer(doc(db, 'shops', shopId));
+  if (!shopSnap.exists()) {
+    throw new PinResetError('shop-not-found', 'Shop record was not found.');
+  }
+  if (String(shopSnap.data()?.ownerUid || '') !== user.uid) {
+    throw new PinResetError(
+      'not-owner',
+      'Only the verified owner of this shop can reset its PIN.'
+    );
+  }
+
+  const pinResetRef = doc(db, 'shops', shopId, 'secrets', 'pin_reset');
+  const resetSnap = await getDocFromServer(pinResetRef);
+  if (!resetSnap.exists()) {
+    throw new PinResetError(
+      'no-challenge',
+      'Verification session not found. Please complete OTP verification again.'
+    );
+  }
+  const resetData = resetSnap.data();
+  if (
+    String(resetData?.ownerUid || '') !== user.uid ||
+    resetData?.status !== 'verified'
+  ) {
+    throw new PinResetError(
+      'invalid-state',
+      'OTP verification is incomplete. Please verify your OTP first.'
+    );
+  }
+  const expiresAtTs = resetData?.expiresAt;
+  if (!(expiresAtTs instanceof Timestamp) || expiresAtTs.toMillis() < Date.now()) {
+    await deleteDoc(pinResetRef).catch(() => {});
+    throw new PinResetError(
+      'expired',
+      'Verification session expired. Please request a new OTP.'
+    );
+  }
+
+  const hashedPin = await createHashedPinRecord(cleanNewPin);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'shops', shopId, 'secrets', 'pin'), {
+    ...hashedPin,
+    ownerUid: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+  batch.delete(pinResetRef);
+  await batch.commit();
+
+  await deletePinOtpNotificationBestEffort(user.uid, shopId);
+}
+
+export async function cancelShopPinResetInFirestore(
+  shopId: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !shopId) return;
+  try {
+    await deleteDoc(doc(db, 'shops', shopId, 'secrets', 'pin_reset'));
+  } catch {
+    // Non-fatal
+  }
+  await deletePinOtpNotificationBestEffort(user.uid, shopId);
+}
+
+// ===== TWO-PARTY OWNER-AUTHORIZED SHOP OWNERSHIP TRANSFER =====
+
+export type OwnershipTransferErrorCode =
+  | 'auth-required'
+  | 'email-unverified'
+  | 'not-owner'
+  | 'shop-not-found'
+  | 'invalid-email'
+  | 'same-account'
+  | 'not-found'
+  | 'not-recipient'
+  | 'expired'
+  | 'too-many-attempts'
+  | 'invalid-code'
+  | 'pin-required'
+  | 'invalid-pin';
+
+export class OwnershipTransferError extends Error {
+  code: OwnershipTransferErrorCode;
+  constructor(code: OwnershipTransferErrorCode, message: string) {
+    super(message);
+    this.name = 'OwnershipTransferError';
+    this.code = code;
+  }
+}
+
+const OWNERSHIP_TRANSFER_TTL_MS = 23 * 60 * 60 * 1000;
+const OWNERSHIP_TRANSFER_MAX_ATTEMPTS = 5;
+
+function mapDocToOwnershipTransfer(
+  docId: string,
+  data: Record<string, unknown>
+): OwnershipTransfer {
+  return {
+    shopId: String(data.shopId || docId),
+    shopName: String(data.shopName || ''),
+    fromUid: String(data.fromUid || ''),
+    fromEmail: String(data.fromEmail || ''),
+    toEmail: String(data.toEmail || ''),
+    attempts: Number(data.attempts || 0),
+    maxAttempts: Number(data.maxAttempts || OWNERSHIP_TRANSFER_MAX_ATTEMPTS),
+    expiresAt: timestampToIso(data.expiresAt),
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: timestampToIso(data.updatedAt),
+  };
+}
+
+export function subscribeIncomingOwnershipTransfers(
+  recipientEmail: string,
+  onData: (transfers: OwnershipTransfer[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const cleanEmail = String(recipientEmail || '').trim().toLowerCase();
+  if (!cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+  const path = 'ownership_transfers';
+  const q = query(
+    collection(db, path),
+    where('toEmail', '==', cleanEmail),
+    limit(25)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapDocToOwnershipTransfer(d.id, d.data()))
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribeOutgoingOwnershipTransfers(
+  ownerUid: string,
+  onData: (transfers: OwnershipTransfer[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!ownerUid) {
+    onData([]);
+    return () => {};
+  }
+  const path = 'ownership_transfers';
+  const q = query(
+    collection(db, path),
+    where('fromUid', '==', ownerUid),
+    limit(25)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapDocToOwnershipTransfer(d.id, d.data()))
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function initiateShopOwnershipTransferInFirestore(
+  shopId: string,
+  recipientEmail: string
+): Promise<{
+  transferCode: string;
+  toEmail: string;
+  expiresAtMs: number;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new OwnershipTransferError(
+      'auth-required',
+      'Sign in with the current shop owner account first.'
+    );
+  }
+  if (!user.emailVerified || !user.email) {
+    throw new OwnershipTransferError(
+      'email-unverified',
+      'Your account email must be verified before transferring ownership.'
+    );
+  }
+
+  const callerEmail = user.email.trim().toLowerCase();
+  const toEmail = String(recipientEmail || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(toEmail) || toEmail.length > 160) {
+    throw new OwnershipTransferError(
+      'invalid-email',
+      'Enter a valid destination email address.'
+    );
+  }
+
+  const shopSnap = await getDocFromServer(doc(db, 'shops', shopId));
+  if (!shopSnap.exists()) {
+    throw new OwnershipTransferError('shop-not-found', 'Shop record not found.');
+  }
+  const shopData = shopSnap.data();
+  const shopOwnerUid = String(shopData?.ownerUid || '');
+  const isOwner = shopOwnerUid === user.uid;
+  const isAdmin = isOwner ? false : await checkIsAdminUser(user);
+  if (!isOwner && !isAdmin) {
+    throw new OwnershipTransferError(
+      'not-owner',
+      'Only the verified current owner of this shop can transfer ownership.'
+    );
+  }
+
+  const shopOwnerEmail = String(
+    shopData?.ownerEmail || (isOwner ? callerEmail : '')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    (shopOwnerEmail && toEmail === shopOwnerEmail) ||
+    (isOwner && toEmail === callerEmail)
+  ) {
+    throw new OwnershipTransferError(
+      'same-account',
+      'Destination email must belong to a different account.'
+    );
+  }
+
+  const transferRef = doc(db, 'ownership_transfers', shopId);
+  try {
+    const existingTransfer = await getDocFromServer(transferRef);
+    if (existingTransfer.exists()) {
+      await deleteDoc(transferRef);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('permission')) {
+      throw err;
+    }
+  }
+
+  const transferCode = generateNumericOtp(6);
+  const { otpHash, otpSalt } = await createHashedOtpRecord(transferCode);
+  const expiresAtMs = Date.now() + OWNERSHIP_TRANSFER_TTL_MS;
+
+  await setDoc(transferRef, {
+    shopId,
+    shopName: String(shopData?.name || 'Village Shop').trim().slice(0, 120),
+    fromUid: shopOwnerUid || user.uid,
+    fromEmail: (shopOwnerEmail || callerEmail).slice(0, 160),
+    toEmail: toEmail.slice(0, 160),
+    codeHash: otpHash,
+    codeSalt: otpSalt,
+    attempts: 0,
+    maxAttempts: OWNERSHIP_TRANSFER_MAX_ATTEMPTS,
+    expiresAt: Timestamp.fromMillis(expiresAtMs),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  return {
+    transferCode,
+    toEmail,
+    expiresAtMs,
+  };
+}
+
+export async function cancelShopOwnershipTransferInFirestore(
+  shopId: string
+): Promise<void> {
+  if (!auth.currentUser || !shopId) return;
+  try {
+    await deleteDoc(doc(db, 'ownership_transfers', shopId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `ownership_transfers/${shopId}`);
+  }
+}
+
+export async function acceptShopOwnershipTransferInFirestore(
+  shopId: string,
+  enteredCode: string,
+  fallbackPinIfLegacyMissing?: string
+): Promise<{
+  transferred: boolean;
+  preservedExistingPin?: boolean;
+  remainingAttempts?: number;
+  lockedOut?: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new OwnershipTransferError(
+      'auth-required',
+      'Sign in with the recipient account first.'
+    );
+  }
+  if (!user.emailVerified || !user.email) {
+    throw new OwnershipTransferError(
+      'email-unverified',
+      'Your recipient account email must be verified first.'
+    );
+  }
+
+  const cleanCode = String(enteredCode || '').replace(/\D/g, '').trim();
+  if (!/^\d{6}$/.test(cleanCode)) {
+    throw new OwnershipTransferError(
+      'invalid-code',
+      'Enter the 6-digit Transfer Code provided by the current shop owner.'
+    );
+  }
+
+  const transferRef = doc(db, 'ownership_transfers', shopId);
+  const transferSnap = await getDocFromServer(transferRef);
+  if (!transferSnap.exists()) {
+    throw new OwnershipTransferError(
+      'not-found',
+      'No active ownership transfer found for this shop.'
+    );
+  }
+
+  const tData = transferSnap.data();
+  const currentEmail = user.email.trim().toLowerCase();
+  if (String(tData?.toEmail || '').toLowerCase() !== currentEmail) {
+    throw new OwnershipTransferError(
+      'not-recipient',
+      'Only the invited recipient email can accept this transfer.'
+    );
+  }
+
+  const expiresAtTs = tData?.expiresAt;
+  if (!(expiresAtTs instanceof Timestamp) || expiresAtTs.toMillis() < Date.now()) {
+    await deleteDoc(transferRef).catch(() => {});
+    throw new OwnershipTransferError(
+      'expired',
+      'This transfer invite has expired. Ask the current owner to generate a new code.'
+    );
+  }
+
+  const attempts = Number(tData?.attempts || 0);
+  const maxAttempts = Number(tData?.maxAttempts || OWNERSHIP_TRANSFER_MAX_ATTEMPTS);
+  if (attempts >= maxAttempts) {
+    await deleteDoc(transferRef).catch(() => {});
+    throw new OwnershipTransferError(
+      'too-many-attempts',
+      'Too many incorrect transfer code attempts. Ask the owner to generate a new code.'
+    );
+  }
+
+  const shopRef = doc(db, 'shops', shopId);
+  const shopSnap = await getDocFromServer(shopRef);
+  if (!shopSnap.exists()) {
+    throw new OwnershipTransferError('shop-not-found', 'Shop record not found.');
+  }
+  const shopData = shopSnap.data();
+  if (String(shopData?.ownerUid || '') !== String(tData?.fromUid || '')) {
+    throw new OwnershipTransferError(
+      'not-found',
+      'Shop ownership changed before transfer could complete.'
+    );
+  }
+
+  const isMatch = await verifyOtpAgainstHashRecord(
+    cleanCode,
+    String(tData?.codeHash || ''),
+    String(tData?.codeSalt || '')
+  );
+
+  if (!isMatch) {
+    const nextAttempts = attempts + 1;
+    if (nextAttempts >= maxAttempts) {
+      await deleteDoc(transferRef).catch(() => {});
+      return { transferred: false, remainingAttempts: 0, lockedOut: true };
+    }
+    await updateDoc(transferRef, {
+      attempts: nextAttempts,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      transferred: false,
+      remainingAttempts: maxAttempts - nextAttempts,
+      lockedOut: false,
+    };
+  }
+
+  const pinRef = doc(db, 'shops', shopId, 'secrets', 'pin');
+  const pinSnap = await getDocFromServer(pinRef);
+  const pinData = pinSnap.exists() ? pinSnap.data() : undefined;
+  const hasValidHashedPin = Boolean(
+    pinData &&
+      typeof pinData.pinHash === 'string' &&
+      /^[a-f0-9]{64}$/.test(pinData.pinHash) &&
+      typeof pinData.pinSalt === 'string' &&
+      /^[a-f0-9]{32}$/.test(pinData.pinSalt) &&
+      pinData.pinAlgo === 'PBKDF2-SHA256-100000' &&
+      pinData.pinVersion === 2
+  );
+
+  const cleanFallbackPin = String(fallbackPinIfLegacyMissing || '').trim();
+  if (!hasValidHashedPin) {
+    if (!cleanFallbackPin) {
+      throw new OwnershipTransferError(
+        'pin-required',
+        'Please set a 4 to 8 digit Shop PIN to complete this transfer.'
+      );
+    }
+    if (!/^\d{4,8}$/.test(cleanFallbackPin)) {
+      throw new OwnershipTransferError(
+        'invalid-pin',
+        'Shop PIN must be 4 to 8 digits.'
+      );
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.update(shopRef, {
+    ownerUid: user.uid,
+    ownerEmail: currentEmail.slice(0, 160),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (hasValidHashedPin) {
+    batch.update(pinRef, {
+      ownerUid: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    const hashedPin = await createHashedPinRecord(cleanFallbackPin);
+    batch.set(pinRef, {
+      ...hashedPin,
+      ownerUid: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.delete(transferRef);
+  await batch.commit();
+
+  return {
+    transferred: true,
+    preservedExistingPin: hasValidHashedPin,
+  };
 }
 
 export async function deleteShopInFirestore(shopId: string): Promise<void> {
@@ -657,6 +1574,7 @@ export async function deleteShopInFirestore(shopId: string): Promise<void> {
       batch.delete(d.ref);
     });
     batch.delete(doc(db, 'shops', shopId, 'secrets', 'pin'));
+    batch.delete(doc(db, 'shops', shopId, 'secrets', 'pin_reset'));
     batch.delete(doc(db, 'shops', shopId));
     await batch.commit();
   } catch (error) {
@@ -762,6 +1680,9 @@ export async function saveOrderToFirestore(
   try {
     await setDoc(doc(db, 'orders', orderDocId), {
       orderId: orderDocId,
+      ...(order.parentOrderId
+        ? { parentOrderId: sanitizeId(order.parentOrderId) }
+        : {}),
       timestamp: order.timestamp.slice(0, 64),
       channel: order.channel,
       shopId: sanitizeId(order.shopId, 'shop'),
@@ -782,26 +1703,306 @@ export async function saveOrderToFirestore(
         subtotal: Number(line.subtotal || 0),
       })),
       customParchi: String(order.customParchi || '').trim().slice(0, 2000),
+      discountTotal: Math.max(0, Math.round(Number(order.discountTotal || 0))),
+      appliedOfferIds: (order.appliedOfferIds || []).slice(0, 30).map((id) => sanitizeId(id)),
       total: Math.max(0, Number(order.total || 0)),
       totalDisplay: String(order.totalDisplay || '').trim().slice(0, 120),
       fullSlip: String(order.fullSlip || '').trim().slice(0, 5000),
       status: 'placed',
+      cancelledBy: '',
+      cancellationReason: '',
       statusUpdatedAt: new Date().toISOString().slice(0, 64),
       createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
+export interface PlaceOrderShopInput {
+  shop: Shop;
+  orderData: {
+    msg: string;
+    parchiText: string;
+    totalDisplay: string;
+    total: number;
+    subtotal: number;
+    discountTotal: number;
+    appliedOfferIds: string[];
+    lines: {
+      name: string;
+      unit: string;
+      price: number;
+      qty: number;
+      subtotal: number;
+    }[];
+  };
+}
+
+export async function placeOrdersInFirestore(params: {
+  customerUid: string;
+  customerName: string;
+  customerPhone: string;
+  customerLandmark: string;
+  customerEmail: string;
+  orderMode: OrderMode;
+  channel?: OrderChannel;
+  shopOrders: PlaceOrderShopInput[];
+}): Promise<{
+  group: OrderGroupRecord;
+  orders: OrderRecord[];
+}> {
+  const {
+    customerUid,
+    customerName,
+    customerPhone,
+    customerLandmark,
+    customerEmail,
+    orderMode,
+    channel = 'app',
+    shopOrders,
+  } = params;
+
+  if (!customerUid) {
+    throw new Error('Verified sign-in is required to place orders.');
+  }
+  if (!Array.isArray(shopOrders) || shopOrders.length === 0) {
+    throw new Error('Your cart is empty.');
+  }
+
+  const nowIso = new Date().toISOString().slice(0, 64);
+  const isMultiShop = shopOrders.length > 1;
+  const groupId = sanitizeId(
+    isMultiShop ? generateUniqueOrderId('VPG') : generateUniqueOrderId('VP')
+  );
+
+  const cleanPhone = String(customerPhone || '').replace(/\D/g, '').slice(-10);
+  const cleanName = String(customerName || '').trim().slice(0, 120);
+  const cleanLandmark = String(customerLandmark || '').trim().slice(0, 200);
+  const cleanEmail = String(customerEmail || '').trim().slice(0, 120);
+
+  const batch = writeBatch(db);
+  const createdOrders: OrderRecord[] = [];
+  const subOrderSummaries: OrderGroupSubOrderSummary[] = [];
+
+  let totalItemsCount = 0;
+  let totalSubtotal = 0;
+  let totalDiscount = 0;
+  let grandTotal = 0;
+  let hasCustomParchi = false;
+
+  shopOrders.forEach((entry, idx) => {
+    const cleanShopId = sanitizeId(entry.shop.id, 'shop');
+    const cleanShopOwnerUid = String(entry.shop.ownerUid || '').trim();
+    if (!cleanShopOwnerUid) {
+      throw new Error(
+        `Shop "${entry.shop.name}" is not yet synced with a verified shopkeeper account.`
+      );
+    }
+
+    const orderDocId = sanitizeId(
+      isMultiShop ? generateUniqueOrderId('VP', idx) : groupId
+    );
+    const items = entry.orderData.lines.slice(0, 50).map((line) => ({
+      name: String(line.name || '').trim().slice(0, 120),
+      unit: String(line.unit || '').trim().slice(0, 60),
+      price: Number(line.price || 0),
+      qty: Math.max(1, Math.round(Number(line.qty) || 1)),
+      subtotal: Number(line.subtotal || 0),
+    }));
+
+    const itemCount = items.reduce((sum, l) => sum + l.qty, 0);
+    const subtotal = Math.max(0, Number(entry.orderData.subtotal || 0));
+    const discountTotal = Math.max(
+      0,
+      Math.round(Number(entry.orderData.discountTotal || 0))
+    );
+    const netTotal = Math.max(0, Number(entry.orderData.total || 0));
+    const appliedOfferIds = (entry.orderData.appliedOfferIds || [])
+      .slice(0, 30)
+      .map((id) => sanitizeId(id));
+    const customParchi = String(entry.orderData.parchiText || '').trim().slice(0, 2000);
+    const totalDisplay = String(entry.orderData.totalDisplay || '').trim().slice(0, 120);
+    const fullSlip = String(entry.orderData.msg || '').trim().slice(0, 5000);
+    const cleanShopName = String(entry.shop.name || '').trim().slice(0, 120);
+
+    if (customParchi) hasCustomParchi = true;
+    totalItemsCount += itemCount;
+    totalSubtotal += subtotal;
+    totalDiscount += discountTotal;
+    grandTotal += netTotal;
+
+    const orderPayload: Record<string, unknown> = {
+      orderId: orderDocId,
+      ...(isMultiShop ? { parentOrderId: groupId } : {}),
+      timestamp: nowIso,
+      channel,
+      shopId: cleanShopId,
+      shopName: cleanShopName,
+      shopOwnerUid: cleanShopOwnerUid,
+      customerUid,
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerLandmark: cleanLandmark,
+      customerEmail: cleanEmail,
+      items,
+      customParchi,
+      discountTotal,
+      appliedOfferIds,
+      total: netTotal,
+      totalDisplay,
+      fullSlip,
+      status: 'placed',
+      cancelledBy: '',
+      cancellationReason: '',
+      statusUpdatedAt: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    batch.set(doc(db, 'orders', orderDocId), orderPayload);
+
+    createdOrders.push({
+      orderId: orderDocId,
+      ...(isMultiShop ? { parentOrderId: groupId } : {}),
+      timestamp: nowIso,
+      channel,
+      shopId: cleanShopId,
+      shopName: cleanShopName,
+      shopOwnerUid: cleanShopOwnerUid,
+      customerUid,
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerLandmark: cleanLandmark,
+      customerEmail: cleanEmail,
+      items,
+      customParchi,
+      discountTotal,
+      appliedOfferIds,
+      total: netTotal,
+      totalDisplay,
+      fullSlip,
+      status: 'placed',
+      cancelledBy: '',
+      cancellationReason: '',
+      statusUpdatedAt: nowIso,
+      syncedToFirestore: true,
+    });
+
+    subOrderSummaries.push({
+      orderId: orderDocId,
+      shopId: cleanShopId,
+      shopName: cleanShopName,
+      whatsapp: entry.shop.whatsapp || '',
+      itemCount,
+      subtotal,
+      discountTotal,
+      total: netTotal,
+      totalDisplay,
+      customParchi,
+      items,
+      fullSlip,
+    });
+  });
+
+  const groupTotalDisplay =
+    grandTotal > 0 || totalSubtotal > 0
+      ? hasCustomParchi
+        ? `₹${Math.round(grandTotal)} + Custom Parchi`
+        : `₹${Math.round(grandTotal)}`
+      : 'As per Custom Parchi';
+
+  const group: OrderGroupRecord = {
+    groupId,
+    timestamp: nowIso,
+    customerUid,
+    customerName: cleanName,
+    customerPhone: cleanPhone,
+    customerLandmark: cleanLandmark,
+    customerEmail: cleanEmail,
+    orderMode,
+    shopIds: subOrderSummaries.map((s) => s.shopId),
+    shopNames: subOrderSummaries.map((s) => s.shopName),
+    subOrderIds: subOrderSummaries.map((s) => s.orderId),
+    subOrders: subOrderSummaries,
+    totalItemsCount,
+    subtotal: Math.round(totalSubtotal),
+    discountTotal: Math.round(totalDiscount),
+    grandTotal: Math.round(grandTotal),
+    totalDisplay: groupTotalDisplay,
+  };
+
+  if (isMultiShop) {
+    batch.set(doc(db, 'order_groups', groupId), {
+      groupId,
+      timestamp: nowIso,
+      customerUid,
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerLandmark: cleanLandmark,
+      customerEmail: cleanEmail,
+      orderMode,
+      shopIds: group.shopIds,
+      shopNames: group.shopNames,
+      subOrderIds: group.subOrderIds,
+      totalItemsCount: group.totalItemsCount,
+      subtotal: group.subtotal,
+      discountTotal: group.discountTotal,
+      grandTotal: group.grandTotal,
+      totalDisplay: group.totalDisplay,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.CREATE,
+      isMultiShop ? `order_groups/${groupId}` : `orders/${groupId}`
+    );
+  }
+
+  return { group, orders: createdOrders };
+}
+
 export async function updateOrderStatusInFirestore(
   orderId: string,
-  status: OrderStatus
+  status: OrderStatus,
+  cancellationReason = '',
+  cancelledByRole: 'shopkeeper' | 'admin' = 'shopkeeper'
 ): Promise<void> {
   const path = `orders/${orderId}`;
   try {
     await updateDoc(doc(db, 'orders', orderId), {
       status,
+      ...(status === 'cancelled'
+        ? {
+            cancelledBy: cancelledByRole,
+            cancellationReason: String(cancellationReason || '').trim().slice(0, 300),
+          }
+        : {}),
+      statusUpdatedAt: new Date().toISOString().slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function cancelOrderByCustomerInFirestore(
+  orderId: string,
+  reason = ''
+): Promise<void> {
+  const path = `orders/${orderId}`;
+  try {
+    await updateDoc(doc(db, 'orders', orderId), {
+      status: 'cancelled',
+      cancelledBy: 'customer',
+      cancellationReason: String(reason || 'Cancelled by customer').trim().slice(0, 300),
       statusUpdatedAt: new Date().toISOString().slice(0, 64),
       updatedAt: serverTimestamp(),
     });
@@ -821,7 +2022,8 @@ export async function deleteOrderInFirestore(orderId: string): Promise<void> {
 
 export async function upsertUserProfileInFirestore(
   user: User,
-  preferredRole?: 'customer' | 'shopkeeper'
+  preferredRole?: 'customer' | 'shopkeeper',
+  fallbackDisplayName?: string
 ): Promise<void> {
   if (!user.emailVerified) return;
   const path = `users/${user.uid}`;
@@ -829,7 +2031,12 @@ export async function upsertUserProfileInFirestore(
     const userRef = doc(db, 'users', user.uid);
     const snap = await getDoc(userRef);
     const displayName =
-      String(user.displayName || user.email?.split('@')[0] || 'User')
+      String(
+        user.displayName ||
+          fallbackDisplayName ||
+          user.email?.split('@')[0] ||
+          'User'
+      )
         .trim()
         .slice(0, 120) || 'User';
     const photoURL = String(user.photoURL || '').trim().slice(0, 1000);
@@ -1060,9 +2267,17 @@ export function subscribeAreas(
             id: String(data.id || d.id),
             districtId: String(data.districtId || ''),
             districtName: String(data.districtName || ''),
+            blockName: data.blockName ? String(data.blockName) : '',
+            blockNameBn: data.blockNameBn ? String(data.blockNameBn) : '',
+            areaType:
+              data.areaType === 'village' || data.areaType === 'town'
+                ? data.areaType
+                : 'area',
             name: String(data.name || ''),
             nameBn: String(data.nameBn || ''),
             pincode: String(data.pincode || ''),
+            lat: typeof data.lat === 'number' ? data.lat : undefined,
+            lng: typeof data.lng === 'number' ? data.lng : undefined,
             enabled: data.enabled !== false,
             sortOrder: Number(data.sortOrder || 0),
             updatedAt: timestampToIso(data.updatedAt),
@@ -1136,14 +2351,28 @@ export async function saveServiceAreaInFirestore(
     `area-${Date.now()}`
   );
   const path = `areas/${id}`;
+  const optionalCoords: Record<string, unknown> = {};
+  if (typeof area.lat === 'number' && Number.isFinite(area.lat) && area.lat >= -90 && area.lat <= 90) {
+    optionalCoords.lat = area.lat;
+  }
+  if (typeof area.lng === 'number' && Number.isFinite(area.lng) && area.lng >= -180 && area.lng <= 180) {
+    optionalCoords.lng = area.lng;
+  }
   try {
     await setDoc(doc(db, 'areas', id), {
       id,
       districtId: sanitizeId(area.districtId, ''),
       districtName: String(area.districtName || '').trim().slice(0, 80),
+      blockName: String(area.blockName || '').trim().slice(0, 80),
+      blockNameBn: String(area.blockNameBn || '').trim().slice(0, 80),
+      areaType:
+        area.areaType === 'village' || area.areaType === 'town'
+          ? area.areaType
+          : 'area',
       name: String(area.name || '').trim().slice(0, 80),
       nameBn: String(area.nameBn || '').trim().slice(0, 80),
       pincode: String(area.pincode || '').trim().slice(0, 10),
+      ...optionalCoords,
       enabled: area.enabled !== false,
       sortOrder: Math.max(0, Math.min(1000, Math.round(area.sortOrder || 0))),
       updatedAt: serverTimestamp(),
@@ -1186,6 +2415,9 @@ export async function seedDefaultLocationsInFirestore(): Promise<void> {
         id: area.id,
         districtId: area.districtId,
         districtName: area.districtName,
+        blockName: area.blockName || '',
+        blockNameBn: area.blockNameBn || '',
+        areaType: area.areaType || 'area',
         name: area.name,
         nameBn: area.nameBn || '',
         pincode: area.pincode || '',

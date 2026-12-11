@@ -37,6 +37,11 @@
           "description": "Display name of the shop's district.",
           "maxLength": 80
         },
+        "blockName": {
+          "type": "string",
+          "description": "Optional block or sub-area name of the shop.",
+          "maxLength": 80
+        },
         "areaId": {
           "type": "string",
           "description": "Slug ID of the authorized village/town/local area inside the district.",
@@ -46,6 +51,19 @@
           "type": "string",
           "description": "Display name of the shop's village/town/local area.",
           "maxLength": 80
+        },
+        "villageName": {
+          "type": "string",
+          "description": "Optional specific village/para name inside the area.",
+          "maxLength": 80
+        },
+        "lat": {
+          "type": "number",
+          "description": "Optional shop latitude coordinate entered by owner/admin."
+        },
+        "lng": {
+          "type": "number",
+          "description": "Optional shop longitude coordinate entered by owner/admin."
         },
         "landmark": {
           "type": "string",
@@ -72,6 +90,18 @@
         "ownerUid": {
           "type": "string",
           "description": "Firebase Auth UID of the shopkeeper who owns this shop.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Verified owner account email kept synced with ownerUid.",
+          "maxLength": 160
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID of the account that originally registered this shop.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -138,19 +168,35 @@
     },
     "ShopSecret": {
       "title": "ShopSecret",
-      "description": "Private shopkeeper PIN configuration isolated from public storefront reads.",
+      "description": "Private shopkeeper PBKDF2-SHA256 hashed PIN configuration isolated from public storefront reads (never plaintext).",
       "type": "object",
       "properties": {
-        "pin": {
+        "pinHash": {
           "type": "string",
-          "description": "4 to 8 digit shopkeeper PIN.",
-          "minLength": 4,
-          "maxLength": 8,
-          "pattern": "^\\d{4,8}$"
+          "description": "64-character lowercase hex PBKDF2-SHA256 hash of the shopkeeper PIN.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "pinSalt": {
+          "type": "string",
+          "description": "32-character lowercase hex random salt for PBKDF2 hashing.",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "pinAlgo": {
+          "type": "string",
+          "description": "Key derivation algorithm identifier.",
+          "enum": ["PBKDF2-SHA256-100000"]
+        },
+        "pinVersion": {
+          "type": "integer",
+          "description": "Schema version of the hashed PIN record."
         },
         "ownerUid": {
           "type": "string",
-          "description": "Firebase Auth UID of the shopkeeper.",
+          "description": "Firebase Auth UID of the verified shopkeeper.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -158,10 +204,89 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when PIN was updated."
+          "description": "Server timestamp when PIN hash was updated."
         }
       },
-      "required": ["pin", "ownerUid", "updatedAt"]
+      "required": ["pinHash", "pinSalt", "pinAlgo", "pinVersion", "ownerUid", "updatedAt"]
+    },
+    "ShopPinReset": {
+      "title": "ShopPinReset",
+      "description": "Time-limited single-use hashed OTP verification challenge restricted strictly to the verified shop owner.",
+      "type": "object",
+      "properties": {
+        "shopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "otpHash": {
+          "type": "string",
+          "description": "64-character lowercase hex PBKDF2-SHA256 hash of the 6-digit OTP.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "otpSalt": {
+          "type": "string",
+          "description": "32-character lowercase hex random salt for OTP hashing.",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "attempts": {
+          "type": "integer",
+          "description": "Number of failed OTP verification attempts so far."
+        },
+        "maxAttempts": {
+          "type": "integer",
+          "description": "Maximum allowed OTP verification attempts."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "verified"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "verifiedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "shopId",
+        "ownerUid",
+        "ownerEmail",
+        "otpHash",
+        "otpSalt",
+        "attempts",
+        "maxAttempts",
+        "status",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "Product": {
       "title": "Product",
@@ -290,6 +415,13 @@
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "parentOrderId": {
+          "type": "string",
+          "description": "Optional parent OrderGroup ID when placed in a multi-shop checkout.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "timestamp": {
           "type": "string",
           "format": "date-time",
@@ -298,7 +430,7 @@
         "channel": {
           "type": "string",
           "description": "Submission channel used at checkout.",
-          "enum": ["whatsapp", "copy", "email"]
+          "enum": ["app", "whatsapp", "copy", "email"]
         },
         "shopId": {
           "type": "string",
@@ -360,9 +492,17 @@
           "description": "Optional handwritten Custom Parchi text.",
           "maxLength": 2000
         },
+        "discountTotal": {
+          "type": "number",
+          "description": "Total timed offer discount applied in INR."
+        },
+        "appliedOfferIds": {
+          "type": "array",
+          "description": "Offer IDs applied to this order."
+        },
         "total": {
           "type": "number",
-          "description": "Numeric subtotal of catalog items."
+          "description": "Numeric subtotal/net payable total of catalog items."
         },
         "totalDisplay": {
           "type": "string",
@@ -380,6 +520,16 @@
           "type": "string",
           "description": "Live order fulfillment status.",
           "enum": ["placed", "confirmed", "preparing", "out_for_delivery", "delivered", "cancelled"]
+        },
+        "cancelledBy": {
+          "type": "string",
+          "description": "Actor role that cancelled the order.",
+          "enum": ["", "customer", "shopkeeper", "admin"]
+        },
+        "cancellationReason": {
+          "type": "string",
+          "description": "Optional order cancellation reason.",
+          "maxLength": 300
         },
         "statusUpdatedAt": {
           "type": "string",
@@ -412,6 +562,123 @@
         "total",
         "totalDisplay",
         "fullSlip",
+        "createdAt"
+      ]
+    },
+    "OrderGroup": {
+      "title": "OrderGroup",
+      "description": "Atomic multi-shop checkout group summary linking sub-orders placed together.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "description": "Unique multi-shop order group identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp string for client display."
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the customer who placed the order group.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "description": "10-digit customer mobile number.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{10}$"
+        },
+        "customerLandmark": {
+          "type": "string",
+          "description": "Village / Para / Landmark.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "customerEmail": {
+          "type": "string",
+          "description": "Optional customer email.",
+          "maxLength": 120
+        },
+        "orderMode": {
+          "type": "string",
+          "description": "Checkout fulfillment mode.",
+          "enum": ["delivery", "pickup"]
+        },
+        "shopIds": {
+          "type": "array",
+          "description": "Target shop IDs included in this checkout."
+        },
+        "shopNames": {
+          "type": "array",
+          "description": "Snapshot of shop names included in this checkout."
+        },
+        "subOrderIds": {
+          "type": "array",
+          "description": "Atomic sub-order IDs created in /orders."
+        },
+        "totalItemsCount": {
+          "type": "integer",
+          "description": "Total item quantity across all sub-orders."
+        },
+        "subtotal": {
+          "type": "number",
+          "description": "Combined subtotal before discounts in INR."
+        },
+        "discountTotal": {
+          "type": "number",
+          "description": "Combined timed offer discounts in INR."
+        },
+        "grandTotal": {
+          "type": "number",
+          "description": "Combined final payable amount in INR."
+        },
+        "totalDisplay": {
+          "type": "string",
+          "description": "Formatted combined order total string.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order group was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order group was updated."
+        }
+      },
+      "required": [
+        "groupId",
+        "timestamp",
+        "customerUid",
+        "customerName",
+        "customerPhone",
+        "customerLandmark",
+        "orderMode",
+        "shopIds",
+        "shopNames",
+        "subOrderIds",
+        "totalItemsCount",
+        "subtotal",
+        "discountTotal",
+        "grandTotal",
+        "totalDisplay",
         "createdAt"
       ]
     },
@@ -491,9 +758,14 @@
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "districtId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "districtName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "blockName": { "type": "string", "maxLength": 80 },
+        "blockNameBn": { "type": "string", "maxLength": 80 },
+        "areaType": { "type": "string", "enum": ["village", "town", "area"] },
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "nameBn": { "type": "string", "maxLength": 80 },
         "pincode": { "type": "string", "maxLength": 10 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
         "enabled": { "type": "boolean" },
         "sortOrder": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -745,6 +1017,7 @@
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "driverUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "driverDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "driverPhone": { "type": "string", "maxLength": 20 },
         "driverPhotoUrl": { "type": "string", "maxLength": 200000 },
         "vehicleType": { "type": "string", "minLength": 1, "maxLength": 64 },
         "modelName": { "type": "string", "minLength": 1, "maxLength": 100 },
@@ -752,6 +1025,11 @@
         "seats": { "type": "integer" },
         "photoUrl": { "type": "string", "maxLength": 200000 },
         "photoStoragePath": { "type": "string", "maxLength": 300 },
+        "customBaseFare": { "type": "number" },
+        "customPerKmRate": { "type": "number" },
+        "customMinimumFare": { "type": "number" },
+        "extraChargeAmount": { "type": "number" },
+        "extraChargeLabel": { "type": "string", "maxLength": 80 },
         "isAvailable": { "type": "boolean" },
         "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "rejectionReason": { "type": "string", "maxLength": 300 },
@@ -811,6 +1089,116 @@
         "driverPhone", "vehicleId", "vehicleModel", "vehicleRegNumber", "vehiclePhotoUrl",
         "cancelledBy", "cancellationReason", "statusUpdatedAt", "createdAt", "updatedAt"
       ]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Verified customer rating and review linked to a real order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["shop", "product"] },
+        "targetId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "rating": { "type": "integer" },
+        "comment": { "type": "string", "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "targetType", "targetId", "shopId", "orderId", "customerUid", "customerName", "rating", "comment", "createdAt", "updatedAt"]
+    },
+    "Offer": {
+      "title": "Offer",
+      "description": "Time-limited shop or product promotional discount managed by shop owner or admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "shopOwnerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeType": { "type": "string", "enum": ["shop", "product"] },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 120 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "titleBn": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "descriptionBn": { "type": "string", "maxLength": 400 },
+        "badgeText": { "type": "string", "maxLength": 40 },
+        "discountType": { "type": "string", "enum": ["percent", "flat"] },
+        "discountValue": { "type": "number" },
+        "maxDiscountAmount": { "type": "number" },
+        "minOrderAmount": { "type": "number" },
+        "startsAt": { "type": "string", "maxLength": 64 },
+        "endsAt": { "type": "string", "maxLength": 64 },
+        "enabled": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 200000 },
+        "imageStoragePath": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "shopId", "shopName", "shopOwnerUid", "scopeType", "title", "discountType", "discountValue", "startsAt", "endsAt", "enabled", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "FavoriteItem": {
+      "title": "FavoriteItem",
+      "description": "User favorite shop or product bookmark.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["shop", "product"] },
+        "shopId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subtitle": { "type": "string", "maxLength": 160 },
+        "imageUrl": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "targetType", "shopId", "title", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Real in-app notification triggered by order or ride status changes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["order", "ride", "offer", "system"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "titleBn": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "messageBn": { "type": "string", "maxLength": 400 },
+        "targetScreen": { "type": "string", "maxLength": 40 },
+        "targetEntityId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "actorUid", "category", "title", "message", "isRead", "createdAt"]
+    },
+    "OwnershipTransfer": {
+      "title": "OwnershipTransfer",
+      "description": "Two-party owner-authorized shop ownership transfer challenge protected by a salted PBKDF2-SHA256 6-digit code.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fromUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "toEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "codeHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "codeSalt": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+        "attempts": { "type": "integer" },
+        "maxAttempts": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shopId", "shopName", "fromUid", "fromEmail", "toEmail", "codeHash", "codeSalt", "attempts", "maxAttempts", "expiresAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -818,9 +1206,13 @@
       "schema": { "$ref": "#/entities/Shop" },
       "description": "Public storefront directory of village shops."
     },
+    "/ownership_transfers/{shopId}": {
+      "schema": { "$ref": "#/entities/OwnershipTransfer" },
+      "description": "Pending two-party shop ownership transfer challenges authorized by the verified current owner."
+    },
     "/shops/{shopId}/secrets/{secretId}": {
       "schema": { "$ref": "#/entities/ShopSecret" },
-      "description": "Private shopkeeper PIN configuration owned by the shopkeeper."
+      "description": "Private shopkeeper hashed PIN ('pin') and single-use hashed OTP reset challenge ('pin_reset') strictly restricted to the verified shop owner."
     },
     "/shops/{shopId}/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
@@ -830,9 +1222,29 @@
       "schema": { "$ref": "#/entities/Order" },
       "description": "Customer orders visible only to the placing customer, the target shop owner, or an admin."
     },
+    "/order_groups/{groupId}": {
+      "schema": { "$ref": "#/entities/OrderGroup" },
+      "description": "Atomic multi-shop checkout group summary readable only by the placing customer or admin."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Authenticated user profiles isolated to self or admin."
+    },
+    "/users/{userId}/favorites/{favId}": {
+      "schema": { "$ref": "#/entities/FavoriteItem" },
+      "description": "Private user favorites for shops and products."
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Private in-app notifications for orders and rides."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Verified customer 5-star reviews and comments."
+    },
+    "/offers/{offerId}": {
+      "schema": { "$ref": "#/entities/Offer" },
+      "description": "Timed shop and product promotional offers."
     },
     "/categories/{categoryId}": {
       "schema": { "$ref": "#/entities/ProductCategory" },

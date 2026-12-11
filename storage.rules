@@ -119,5 +119,21 @@ service firebase.storage {
         && request.auth.token.email_verified == true
         && request.auth.token.email == 'mdimransk475@gmail.com';
     }
+
+    // Timed offer banners uploaded by verified shopkeepers or Primary Super Admin
+    match /offers/{ownerUid}/{shopId}/{offerId}/{fileName} {
+      allow read: if true;
+
+      allow create, update: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == ownerUid || request.auth.token.email == 'mdimransk475@gmail.com')
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (request.auth.uid == ownerUid || request.auth.token.email == 'mdimransk475@gmail.com');
+    }
   }
 }

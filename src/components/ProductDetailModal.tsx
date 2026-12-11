@@ -1,4 +1,6 @@
+import { User } from 'firebase/auth';
 import {
+  Heart,
   MapPin,
   MessageCircle,
   Minus,
@@ -9,16 +11,32 @@ import {
   Zap,
 } from 'lucide-react';
 import { getTranslator, translateCategory } from '../i18n/translations';
-import { Language, ProductItem, Shop } from '../types/parchi';
+import { buildFavoriteId } from '../services/marketplaceExtrasService';
+import {
+  FavoriteItem,
+  Language,
+  Offer,
+  OrderRecord,
+  ProductItem,
+  Review,
+  Shop,
+} from '../types/parchi';
 import {
   getDiscountPercent,
+  getPrimaryProductImageUrl,
   getProductImages,
   isShopOpenForOrders,
   isValidIndian12DigitWhatsApp,
   normalizeIndianWhatsApp,
   openWhatsAppAnchor,
 } from '../utils/helpers';
+import {
+  computeSingleUnitDiscount,
+  getBestActiveOfferForProduct,
+} from '../utils/istTime';
+import { OfferCountdownBadge } from './OfferCountdownBadge';
 import { ProductImageCarousel } from './ProductImageCarousel';
+import { ReviewsSection } from './ReviewsSection';
 
 interface ProductDetailModalProps {
   open: boolean;
@@ -26,6 +44,22 @@ interface ProductDetailModalProps {
   item: ProductItem | null;
   shop?: Shop | null;
   qty: number;
+  offers?: Offer[];
+  reviews?: Review[];
+  customerOrders?: OrderRecord[];
+  currentUser?: User | null;
+  isAdmin?: boolean;
+  favorites?: FavoriteItem[];
+  onToggleFavorite?: (input: {
+    targetType: 'shop' | 'product';
+    shopId: string;
+    productId?: string;
+    title: string;
+    subtitle?: string;
+    imageUrl?: string;
+  }) => void;
+  onOpenProfile?: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'error') => void;
   onClose: () => void;
   onUpdateQty: (item: ProductItem, delta: number, shop?: Shop) => void;
   onBuyNow?: (item: ProductItem, shop?: Shop) => void;
@@ -38,6 +72,15 @@ export function ProductDetailModal({
   item,
   shop,
   qty,
+  offers = [],
+  reviews = [],
+  customerOrders = [],
+  currentUser = null,
+  isAdmin = false,
+  favorites = [],
+  onToggleFavorite,
+  onOpenProfile,
+  onNotify,
   onClose,
   onUpdateQty,
   onBuyNow,
@@ -53,6 +96,23 @@ export function ProductDetailModal({
   const discountPct = getDiscountPercent(item.price, item.mrp);
   const waDigits = shop ? normalizeIndianWhatsApp(shop.whatsapp) : '';
   const hasValidWa = isValidIndian12DigitWhatsApp(waDigits);
+  const parentShopId = shop?.id || item.shopId || '';
+  const bestOffer = getBestActiveOfferForProduct(
+    offers,
+    parentShopId,
+    item.id,
+    item.price
+  );
+  const offerSaving = bestOffer
+    ? computeSingleUnitDiscount(item.price, bestOffer)
+    : 0;
+  const effectivePrice = Math.max(0, item.price - offerSaving);
+  const isFav = Boolean(
+    parentShopId &&
+      favorites.some(
+        (f) => f.id === buildFavoriteId('product', parentShopId, item.id)
+      )
+  );
 
   return (
     <div
@@ -67,14 +127,39 @@ export function ProductDetailModal({
           <span className="font-display text-sm font-bold tracking-tight text-[#14532d]">
             {tr.productDetailsTitle}
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={tr.cancel}
-            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl text-stone-500 hover:bg-stone-100 hover:text-stone-900"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onToggleFavorite && parentShopId && (
+              <button
+                type="button"
+                onClick={() =>
+                  onToggleFavorite({
+                    targetType: 'product',
+                    shopId: parentShopId,
+                    productId: item.id,
+                    title: item.name,
+                    subtitle: `${item.unit} · ₹${item.price}${shop ? ` · ${shop.name}` : ''}`,
+                    imageUrl: getPrimaryProductImageUrl(item) || undefined,
+                  })
+                }
+                aria-label={isFav ? 'Remove from favorites' : 'Save to favorites'}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-stone-200 text-stone-600 hover:bg-stone-50"
+              >
+                <Heart
+                  className={`h-4 w-4 ${
+                    isFav ? 'fill-red-500 text-red-500' : 'text-stone-600'
+                  }`}
+                />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={tr.cancel}
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl text-stone-500 hover:bg-stone-100 hover:text-stone-900"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         {/* 2-Column Contiguous PDP Grid */}
@@ -122,8 +207,13 @@ export function ProductDetailModal({
               {/* Price & Discount Row */}
               <div className="flex flex-wrap items-baseline gap-3">
                 <span className="font-mono-nums text-2xl font-extrabold text-[#14532d]">
-                  ₹{item.price}
+                  ₹{effectivePrice}
                 </span>
+                {offerSaving > 0 && (
+                  <span className="font-mono-nums text-sm text-stone-400 line-through">
+                    ₹{item.price}
+                  </span>
+                )}
                 {discountPct > 0 && item.mrp && (
                   <>
                     <span className="font-mono-nums text-sm text-stone-400 line-through">
@@ -140,6 +230,14 @@ export function ProductDetailModal({
                   </span>
                 )}
               </div>
+
+              {bestOffer && (
+                <OfferCountdownBadge
+                  offer={bestOffer}
+                  lang={lang}
+                  showSchedule
+                />
+              )}
 
               {/* Availability */}
               <p
@@ -236,7 +334,7 @@ export function ProductDetailModal({
                       onClick={() => onUpdateQty(item, 1, shop || undefined)}
                       className="min-h-[48px] w-full rounded-xl bg-[#14532d] px-4 text-sm font-bold text-white transition-colors hover:bg-[#0f4022]"
                     >
-                      {tr.addToCart} — ₹{item.price}
+                      {tr.addToCart} — ₹{effectivePrice}
                     </button>
                   ) : (
                     <div className="flex min-h-[48px] items-center justify-between overflow-hidden rounded-xl border border-[#14532d]/30 bg-[#eef6f1]">
@@ -249,7 +347,7 @@ export function ProductDetailModal({
                         <Minus className="h-4 w-4" />
                       </button>
                       <span className="font-mono-nums text-sm font-extrabold text-[#14532d]">
-                        {qty} × ₹{item.price}
+                        {qty} × ₹{effectivePrice}
                       </span>
                       <button
                         type="button"
@@ -284,7 +382,7 @@ export function ProductDetailModal({
                   onClick={() =>
                     openWhatsAppAnchor(
                       waDigits,
-                      `Hello ${shop.name}, I have a question about "${item.name} (${item.unit}) - ₹${item.price}" on Village Parchi.`
+                      `Hello ${shop.name}, I have a question about "${item.name} (${item.unit}) - ₹${effectivePrice}" on Village Parchi.`
                     )
                   }
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 text-xs font-bold text-[#14532d] hover:bg-stone-50"
@@ -296,6 +394,28 @@ export function ProductDetailModal({
             </div>
           </div>
         </div>
+
+        {/* Verified Product Reviews */}
+        {parentShopId && (
+          <div className="border-t border-stone-100 p-4 sm:p-6">
+            <ReviewsSection
+              lang={lang}
+              targetType="product"
+              shopId={parentShopId}
+              productId={item.id}
+              targetName={item.name}
+              reviews={reviews}
+              customerOrders={customerOrders}
+              currentUser={currentUser}
+              isAdmin={isAdmin}
+              onOpenProfile={() => {
+                onClose();
+                onOpenProfile?.();
+              }}
+              onNotify={onNotify}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

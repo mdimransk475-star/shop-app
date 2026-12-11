@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Bell,
   Car,
   ClipboardList,
   Grid2x2,
@@ -17,6 +18,7 @@ import { CheckoutScreen } from './components/CheckoutScreen';
 import { ConfirmModal } from './components/ConfirmModal';
 import { CustomerOrdersScreen } from './components/CustomerOrdersScreen';
 import { HomeScreen } from './components/HomeScreen';
+import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { ProductDetailModal } from './components/ProductDetailModal';
 import { ProfileScreen } from './components/ProfileScreen';
 import { ShopScreen } from './components/ShopScreen';
@@ -35,10 +37,15 @@ import {
   APP_ADMIN_EMAIL,
   auth,
   checkIsAdminUser,
+  EmailSignUpResult,
   formatFirebaseErrorMessage,
   isPrimaryAdminUser,
+  resendVerificationEmail,
+  sendPasswordResetForEmail,
+  signInWithEmail,
   signInWithGoogle,
   signOutGoogle,
+  signUpWithEmail,
 } from './firebase';
 import { getTranslator, translateCategory } from './i18n/translations';
 import {
@@ -55,15 +62,24 @@ import {
   subscribeAllMarketplaceProducts,
   subscribeAreas,
   subscribeCategories,
+  subscribeCustomerOrders,
   subscribeDistricts,
   subscribePublishedHomepageConfig,
   subscribeShopProducts,
   subscribeShops,
   subscribeShopsByLocation,
+  subscribeUsersForAdmin,
   updateProductInFirestore,
   updateShopDetailsInFirestore,
   upsertUserProfileInFirestore,
 } from './services/firestoreService';
+import {
+  subscribeAllOffers,
+  subscribeAllReviews,
+  subscribeUserFavorites,
+  subscribeUserNotifications,
+  toggleFavoriteInFirestore,
+} from './services/marketplaceExtrasService';
 import { deleteShopPhotoFromStorage } from './services/storageService';
 import {
   subscribeApprovedOnlineVehicles,
@@ -71,14 +87,21 @@ import {
   subscribeVehicleCategories,
 } from './services/transportService';
 import {
+  AppNotification,
+  CartByShop,
   Category,
   DriverVehicle,
+  FavoriteItem,
   HomepageConfig,
   Language,
   MarketplaceCategory,
+  Offer,
   OrderMode,
+  OrderRecord,
+  ParchiByShop,
   ProductItem,
   RadiusMetersOption,
+  Review,
   Screen,
   ServiceArea,
   ServiceDistrict,
@@ -88,9 +111,12 @@ import {
   VehicleCategory,
 } from './types/parchi';
 import {
+  clearUserOrderCache,
   doesShopMatchLocation,
   getCartStats,
+  getMultiShopTotals,
   isShopOpenForOrders,
+  isShopVisibleToCustomers,
   isValidIndian12DigitWhatsApp,
   loadSelectedLocation,
   loadShops,
@@ -101,6 +127,14 @@ import {
   saveUnlockedShops,
 } from './utils/helpers';
 import { createDefaultHomepageConfig } from './utils/homepageConfig';
+import {
+  GeoCoords,
+  hasAttemptedAutoLocationThisSession,
+  markAutoLocationAttemptedThisSession,
+  matchNearestServiceArea,
+  requestBrowserCoordinates,
+} from './utils/locationDetect';
+import { createHashedPinRecord } from './utils/pinCrypto';
 
 interface ConfirmRequest {
   message: string;
@@ -156,8 +190,8 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>('home');
   const [selectedCategory, setSelectedCategory] = useState<Category>('All');
   const [activeShopId, setActiveShopId] = useState<string | null>(null);
-  const [cart, setCart] = useState<Record<string, number>>({});
-  const [customParchi, setCustomParchi] = useState('');
+  const [cartByShop, setCartByShop] = useState<CartByShop>({});
+  const [parchiByShop, setParchiByShop] = useState<ParchiByShop>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [inspectedProduct, setInspectedProduct] = useState<{
@@ -165,14 +199,14 @@ export default function App() {
     shop?: Shop;
   } | null>(null);
 
-  const [unlockedShops, setUnlockedShops] = useState<string[]>(() =>
-    loadUnlockedShops()
-  );
-  const [editorShopId, setEditorShopId] = useState<string | null>(
-    () => loadShops()[0]?.id || null
-  );
+  const [unlockedShops, setUnlockedShops] = useState<string[]>([]);
+  const [editorShopId, setEditorShopId] = useState<string | null>(null);
   const [shopkeeperStartOnboarding, setShopkeeperStartOnboarding] =
     useState(false);
+  const [adminOwnerEmailByUid, setAdminOwnerEmailByUid] = useState<
+    Record<string, string>
+  >({});
+  const prevUidRef = useRef<string | null>(null);
 
   const [confirmState, setConfirmState] = useState<ConfirmRequest | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
@@ -202,7 +236,33 @@ export default function App() {
     'book' | 'history'
   >('book');
 
+  // Marketplace Extras: Reviews, Timed Offers, Favorites, Notifications, Customer Orders & GPS
+  const [reviews, setReviews] = useState<Review[]>([]);
+  const [offers, setOffers] = useState<Offer[]>([]);
+  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [customerOrders, setCustomerOrders] = useState<OrderRecord[]>([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [userCoords, setUserCoords] = useState<GeoCoords | null>(null);
+  const [authRefreshTick, setAuthRefreshTick] = useState(0);
+  const [toastBanner, setToastBanner] = useState<{
+    msg: string;
+    tone: 'info' | 'error';
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
   const tr = getTranslator(lang);
+
+  function showToast(msg: string, tone: 'info' | 'error' = 'info') {
+    setToastBanner({ msg, tone });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastBanner(null);
+    }, 4500);
+  }
 
   // Listen for Google Maps daily demo quota exhaustion
   useEffect(() => {
@@ -211,13 +271,32 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
-  // Firebase Auth listener + Admin check + Profile & saved location sync
+  // Firebase Auth listener + Admin check + Profile & saved location sync + Strict UID session isolation
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
+      const nextUid = user?.uid || null;
+      const prevUid = prevUidRef.current;
+      if (prevUid !== nextUid) {
+        if (prevUid) {
+          clearUserOrderCache(prevUid);
+          setCartByShop({});
+          setParchiByShop({});
+        }
+        prevUidRef.current = nextUid;
+        setUnlockedShops(loadUnlockedShops(nextUid));
+        setEditorShopId(null);
+        setCustomerOrders([]);
+        setFavorites([]);
+        setNotifications([]);
+      }
       setCurrentUser(user);
       if (user) {
         void checkIsAdminUser(user).then((flag) => setIsAdmin(flag));
-        void upsertUserProfileInFirestore(user);
+        void upsertUserProfileInFirestore(
+          user,
+          undefined,
+          localStorage.getItem(STORAGE_KEYS.CUST_NAME) || undefined
+        );
         if (!localStorage.getItem(STORAGE_KEYS.SELECTED_LOCATION)) {
           void getUserSelectedLocationFromFirestore(user.uid).then(
             (cloudLoc) => {
@@ -233,12 +312,132 @@ export default function App() {
         }
       } else {
         setIsAdmin(false);
+        setAdminOwnerEmailByUid({});
         setPreviewHomepageConfig(null);
+        setFavorites([]);
+        setNotifications([]);
+        setCustomerOrders([]);
         setScreen((prev) => (prev === 'admin' ? 'home' : prev));
       }
     });
     return unsubscribe;
   }, []);
+
+  // Admin-only read-only owner email lookup for audit visibility (no PII exposed to non-admins)
+  useEffect(() => {
+    if (!isAdmin) {
+      setAdminOwnerEmailByUid({});
+      return;
+    }
+    const unsubUsers = subscribeUsersForAdmin(
+      (users) => {
+        const lookup: Record<string, string> = {};
+        for (const u of users) {
+          if (u.uid && u.email) {
+            lookup[u.uid] = u.email;
+          }
+        }
+        setAdminOwnerEmailByUid(lookup);
+      },
+      (err) => {
+        console.warn('Admin user directory lookup warning:', err.message);
+      }
+    );
+    return unsubUsers;
+  }, [isAdmin]);
+
+  // Real-time Verified Reviews & Timed Offers subscriptions (public storefront)
+  useEffect(() => {
+    const unsubReviews = subscribeAllReviews(setReviews, (err) => {
+      console.warn('Reviews listener warning:', err.message);
+    });
+    const unsubOffers = subscribeAllOffers(setOffers, (err) => {
+      console.warn('Offers listener warning:', err.message);
+    });
+    return () => {
+      unsubReviews();
+      unsubOffers();
+    };
+  }, []);
+
+  // Real-time User Favorites, In-App Notifications, and Verified Order History
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    if (!uid || !currentUser.emailVerified) {
+      setFavorites([]);
+      setNotifications([]);
+      setCustomerOrders([]);
+      return;
+    }
+    const unsubFavs = subscribeUserFavorites(uid, setFavorites, (err) => {
+      console.warn('Favorites listener warning:', err.message);
+    });
+    const unsubNotifs = subscribeUserNotifications(
+      uid,
+      setNotifications,
+      (err) => {
+        console.warn('Notifications listener warning:', err.message);
+      }
+    );
+    const unsubOrders = subscribeCustomerOrders(
+      uid,
+      setCustomerOrders,
+      (err) => {
+        console.warn('Customer orders listener warning:', err.message);
+      }
+    );
+    return () => {
+      unsubFavs();
+      unsubNotifs();
+      unsubOrders();
+    };
+  }, [currentUser?.uid, currentUser?.emailVerified, authRefreshTick]);
+
+  // Auto-detect email verification when user clicks verification link and returns to tab
+  useEffect(() => {
+    if (!currentUser || currentUser.emailVerified) return;
+    let lastCheckedAt = 0;
+
+    async function checkVerificationStatus() {
+      const now = Date.now();
+      if (now - lastCheckedAt < 4000) return;
+      lastCheckedAt = now;
+      const activeUser = auth.currentUser;
+      if (!activeUser || activeUser.emailVerified) return;
+      try {
+        await activeUser.reload();
+        if (activeUser.emailVerified) {
+          await activeUser.getIdToken(true);
+          setCurrentUser(auth.currentUser);
+          setAuthRefreshTick((n) => n + 1);
+          void upsertUserProfileInFirestore(
+            activeUser,
+            undefined,
+            localStorage.getItem(STORAGE_KEYS.CUST_NAME) || undefined
+          );
+          const flag = await checkIsAdminUser(activeUser);
+          setIsAdmin(flag);
+        }
+      } catch {
+        // ignore transient reload failures
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkVerificationStatus();
+      }
+    };
+    const onFocus = () => {
+      void checkVerificationStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [currentUser?.uid, currentUser?.emailVerified]);
 
   // Real-time Districts & Service Areas subscriptions
   useEffect(() => {
@@ -278,6 +477,45 @@ export default function App() {
 
   const hasRemoteLocations =
     remoteDistricts.length > 0 && remoteAreas.length > 0;
+
+  // Single-session gentle browser geolocation assist (never overwrites explicit saved choice)
+  useEffect(() => {
+    if (
+      effectiveDistricts.length === 0 ||
+      effectiveAreas.length === 0 ||
+      hasAttemptedAutoLocationThisSession()
+    ) {
+      return;
+    }
+    markAutoLocationAttemptedThisSession();
+    let cancelled = false;
+    void requestBrowserCoordinates(5000).then((coords) => {
+      if (cancelled || !coords) return;
+      setUserCoords(coords);
+      if (!localStorage.getItem(STORAGE_KEYS.SELECTED_LOCATION)) {
+        const matched = matchNearestServiceArea(
+          coords,
+          effectiveDistricts,
+          effectiveAreas
+        );
+        if (matched) {
+          setSelectedLocation(matched.location);
+          saveSelectedLocation(matched.location);
+          const label = formatSelectedLocationLabel(
+            matched.location,
+            effectiveDistricts,
+            effectiveAreas,
+            lang
+          );
+          setVillageLocation(label);
+          localStorage.setItem(STORAGE_KEYS.VILLAGE_LOCATION, label);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveDistricts, effectiveAreas, lang]);
 
   // Automatically initialize default West Bengal districts & areas in Firestore once when an Admin signs in
   useEffect(() => {
@@ -421,7 +659,6 @@ export default function App() {
       const groupItems = marketplaceByShop.get(fs.id);
       return {
         ...fs,
-        pin: cached?.pin,
         items: liveItems ?? groupItems ?? cached?.items ?? [],
       };
     });
@@ -450,7 +687,6 @@ export default function App() {
         const groupItems = marketplaceByShop.get(fs.id);
         return {
           ...fs,
-          pin: cached?.pin,
           items: liveItems ?? groupItems ?? cached?.items ?? [],
         };
       });
@@ -473,28 +709,80 @@ export default function App() {
     selectedLocation,
   ]);
 
-  // Keep editorShopId pointing to a valid shop when shops load
+  // Prune Firestore-backed duplicates & legacy credentials from localStorage so Firestore remains the sole source of truth
   useEffect(() => {
-    if (
-      shops.length > 0 &&
-      (!editorShopId || !shops.some((s) => s.id === editorShopId))
-    ) {
-      setEditorShopId(shops[0].id);
+    const remoteSet = new Set(firestoreShops.map((fs) => fs.id));
+    const pruned = localShops.filter(
+      (ls) => ls.source !== 'firestore' && !ls.ownerUid && !remoteSet.has(ls.id)
+    );
+    if (pruned.length !== localShops.length) {
+      saveShops(pruned);
+      setLocalShops(pruned);
     }
-  }, [shops, editorShopId]);
+  }, [firestoreShops, localShops]);
+
+  const myEditableShops = useMemo(
+    () =>
+      shops.filter((s) =>
+        s.ownerUid
+          ? Boolean(currentUser?.uid && s.ownerUid === currentUser.uid)
+          : !s.draftOwnerUid || (currentUser?.uid ? s.draftOwnerUid === currentUser.uid : false)
+      ),
+    [shops, currentUser?.uid]
+  );
+
+  // Keep editorShopId pointing strictly to a shop owned by the signed-in account
+  useEffect(() => {
+    if (myEditableShops.length === 0) {
+      if (editorShopId !== null) setEditorShopId(null);
+      return;
+    }
+    if (!editorShopId || !myEditableShops.some((s) => s.id === editorShopId)) {
+      setEditorShopId(myEditableShops[0].id);
+    }
+  }, [myEditableShops, editorShopId]);
+
+  // Revoke any unlockedShop entry immediately if ownership of that shop transferred away
+  useEffect(() => {
+    if (!currentUser?.uid || shops.length === 0) return;
+    const editableIds = new Set(myEditableShops.map((s) => s.id));
+    setUnlockedShops((prev) => {
+      const pruned = prev.filter((id) => editableIds.has(id));
+      if (pruned.length !== prev.length) {
+        saveUnlockedShops(pruned, currentUser.uid);
+        return pruned;
+      }
+      return prev;
+    });
+  }, [currentUser?.uid, shops.length, myEditableShops]);
 
   const localOnlyShops = useMemo(
     () =>
       localShops.filter(
         (ls) =>
           ls.source !== 'firestore' &&
-          !firestoreShops.some((fs) => fs.id === ls.id)
+          !ls.ownerUid &&
+          !firestoreShops.some((fs) => fs.id === ls.id) &&
+          (!ls.draftOwnerUid || ls.draftOwnerUid === currentUser?.uid)
       ),
-    [localShops, firestoreShops]
+    [localShops, firestoreShops, currentUser?.uid]
+  );
+
+  const allVisibleShops = useMemo(
+    () => shops.filter(isShopVisibleToCustomers),
+    [shops]
+  );
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
   );
 
   const activeShop = shops.find((s) => s.id === activeShopId) || null;
-  const cartStats = getCartStats(activeShop, cart);
+  const activeShopCart = activeShop ? cartByShop[activeShop.id] || {} : {};
+  const activeShopParchi = activeShop ? parchiByShop[activeShop.id] || '' : '';
+  const activeShopCartStats = getCartStats(activeShop, activeShopCart);
+  const multiCartTotals = getMultiShopTotals(cartByShop, parchiByShop, shops);
 
   function handleChangeLanguage(nextLang: Language) {
     setLang(nextLang);
@@ -522,10 +810,8 @@ export default function App() {
 
     if (activeShop && !doesShopMatchLocation(activeShop, nextLoc)) {
       setActiveShopId(null);
-      setCart({});
-      setCustomParchi('');
       setInspectedProduct(null);
-      if (screen === 'shop' || screen === 'checkout') {
+      if (screen === 'shop') {
         setScreen('home');
       }
     }
@@ -561,11 +847,137 @@ export default function App() {
     }
   }
 
+  async function handleSignInEmail(email: string, password: string) {
+    setStorageError(null);
+    await signInWithEmail(email, password);
+  }
+
+  async function handleSignUpEmail(
+    email: string,
+    password: string,
+    displayName: string
+  ): Promise<EmailSignUpResult> {
+    setStorageError(null);
+    const result = await signUpWithEmail(email, password, displayName);
+    const cleanName = result.displayName.trim();
+    const cleanEmail = (result.credential.user.email || email).trim();
+    if (cleanName) {
+      localStorage.setItem(STORAGE_KEYS.CUST_NAME, cleanName);
+    }
+    if (cleanEmail) {
+      localStorage.setItem(STORAGE_KEYS.CUST_EMAIL, cleanEmail);
+    }
+    setCurrentUser(auth.currentUser);
+    setAuthRefreshTick((n) => n + 1);
+    if (auth.currentUser?.emailVerified) {
+      void upsertUserProfileInFirestore(
+        auth.currentUser,
+        undefined,
+        cleanName || undefined
+      );
+    }
+    return result;
+  }
+
+  async function handleResetPassword(email: string) {
+    setStorageError(null);
+    await sendPasswordResetForEmail(email);
+  }
+
+  async function handleResendVerification() {
+    if (!auth.currentUser) return;
+    await resendVerificationEmail(auth.currentUser);
+  }
+
+  async function handleRefreshAuthUser() {
+    if (!auth.currentUser) return;
+    await auth.currentUser.reload();
+    await auth.currentUser.getIdToken(true);
+    setCurrentUser(auth.currentUser);
+    setAuthRefreshTick((n) => n + 1);
+    if (auth.currentUser.emailVerified) {
+      void upsertUserProfileInFirestore(
+        auth.currentUser,
+        undefined,
+        localStorage.getItem(STORAGE_KEYS.CUST_NAME) || undefined
+      );
+      const flag = await checkIsAdminUser(auth.currentUser);
+      setIsAdmin(flag);
+      showToast(
+        lang === 'bn'
+          ? 'ইমেল সফলভাবে ভেরিফাই হয়েছে!'
+          : 'Email verified successfully!',
+        'info'
+      );
+    }
+  }
+
+  async function handleToggleFavorite(input: {
+    targetType: 'shop' | 'product';
+    shopId: string;
+    productId?: string;
+    title: string;
+    subtitle?: string;
+    imageUrl?: string;
+  }) {
+    if (!currentUser) {
+      showToast(
+        lang === 'bn'
+          ? 'পছন্দের তালিকা সেভ করতে প্রোফাইল থেকে সাইন ইন করুন।'
+          : 'Sign in on Profile to save favorites across your devices.',
+        'info'
+      );
+      return;
+    }
+    if (!currentUser.emailVerified) {
+      showToast(tr.reviewVerifyEmailHint, 'error');
+      return;
+    }
+    const existing = favorites.some((f) =>
+      input.targetType === 'product'
+        ? f.targetType === 'product' &&
+          f.shopId === input.shopId &&
+          f.productId === input.productId
+        : f.targetType === 'shop' && f.shopId === input.shopId
+    );
+    try {
+      const added = await toggleFavoriteInFirestore({
+        userId: currentUser.uid,
+        currentlyFavorited: existing,
+        ...input,
+      });
+      showToast(
+        added
+          ? lang === 'bn'
+            ? `"${input.title}" পছন্দে যোগ করা হয়েছে।`
+            : `Saved "${input.title}" to Favorites.`
+          : lang === 'bn'
+            ? `"${input.title}" পছন্দ থেকে সরানো হয়েছে।`
+            : `Removed "${input.title}" from Favorites.`,
+        'info'
+      );
+    } catch (err) {
+      showToast(formatFirebaseErrorMessage(err, lang, 'write'), 'error');
+    }
+  }
+
   async function handleSignOutGoogle() {
+    const prevUid = currentUser?.uid;
     try {
       await signOutGoogle();
+      if (prevUid) {
+        clearUserOrderCache(prevUid);
+        saveUnlockedShops([], prevUid);
+      } else {
+        clearUserOrderCache(null);
+      }
       setUnlockedShops([]);
-      saveUnlockedShops([]);
+      setEditorShopId(null);
+      setCustomerOrders([]);
+      setFavorites([]);
+      setNotifications([]);
+      setCartByShop({});
+      setParchiByShop({});
       setStorageError(null);
     } catch (err) {
       setStorageError(formatFirebaseErrorMessage(err, lang, 'auth'));
@@ -573,46 +985,29 @@ export default function App() {
   }
 
   function handleOpenShop(shopId: string) {
-    const { count } = getCartStats(activeShop, cart);
-    const hasContent = count > 0 || customParchi.trim().length > 0;
-
-    if (activeShopId && activeShopId !== shopId && hasContent) {
-      setConfirmState({
-        message: tr.confirmSwitchShop,
-        danger: false,
-        onConfirm: () => {
-          setConfirmState(null);
-          setCart({});
-          setCustomParchi('');
-          setActiveShopId(shopId);
-          setSearchQuery('');
-          setScreen('shop');
-          window.scrollTo(0, 0);
-        },
-      });
-      return;
-    }
-
-    if (activeShopId !== shopId) {
-      setCart({});
-      setCustomParchi('');
-    }
     setActiveShopId(shopId);
     setSearchQuery('');
     setScreen('shop');
     window.scrollTo(0, 0);
   }
 
-  function applyCartDelta(itemId: string, delta: number) {
-    setCart((prev) => {
-      const next = (prev[itemId] || 0) + delta;
-      const copy = { ...prev };
-      if (next <= 0) {
-        delete copy[itemId];
+  function applyCartDelta(shopId: string, itemId: string, delta: number) {
+    setCartByShop((prev) => {
+      const shopCart = prev[shopId] || {};
+      const nextQty = (shopCart[itemId] || 0) + delta;
+      const nextShopCart = { ...shopCart };
+      if (nextQty <= 0) {
+        delete nextShopCart[itemId];
       } else {
-        copy[itemId] = next;
+        nextShopCart[itemId] = nextQty;
       }
-      return copy;
+      const nextAll = { ...prev };
+      if (Object.keys(nextShopCart).length === 0) {
+        delete nextAll[shopId];
+      } else {
+        nextAll[shopId] = nextShopCart;
+      }
+      return nextAll;
     });
   }
 
@@ -628,31 +1023,7 @@ export default function App() {
     if (!resolvedShop) return;
     if (!isShopOpenForOrders(resolvedShop)) return;
 
-    const { count } = getCartStats(activeShop, cart);
-    const hasContent = count > 0 || customParchi.trim().length > 0;
-
-    if (activeShopId && activeShopId !== resolvedShop.id && hasContent) {
-      setConfirmState({
-        message: tr.confirmSwitchShop,
-        danger: false,
-        onConfirm: () => {
-          setConfirmState(null);
-          setActiveShopId(resolvedShop.id);
-          setCustomParchi('');
-          setCart(delta > 0 ? { [item.id]: delta } : {});
-        },
-      });
-      return;
-    }
-
-    if (activeShopId !== resolvedShop.id) {
-      setActiveShopId(resolvedShop.id);
-      setCustomParchi('');
-      setCart(delta > 0 ? { [item.id]: delta } : {});
-      return;
-    }
-
-    applyCartDelta(item.id, delta);
+    applyCartDelta(resolvedShop.id, item.id, delta);
   }
 
   function handleBuyNow(item: ProductItem, targetShop?: Shop) {
@@ -663,68 +1034,62 @@ export default function App() {
     if (!resolvedShop) return;
     if (!isShopOpenForOrders(resolvedShop)) return;
 
-    const { count } = getCartStats(activeShop, cart);
-    const hasContent = count > 0 || customParchi.trim().length > 0;
-
-    if (activeShopId && activeShopId !== resolvedShop.id && hasContent) {
-      setConfirmState({
-        message: tr.confirmSwitchShop,
-        danger: false,
-        onConfirm: () => {
-          setConfirmState(null);
-          setActiveShopId(resolvedShop.id);
-          setCustomParchi('');
-          setCart({ [item.id]: 1 });
-          setScreen('checkout');
-          window.scrollTo(0, 0);
-        },
-      });
-      return;
+    const currentQty = cartByShop[resolvedShop.id]?.[item.id] || 0;
+    if (currentQty === 0) {
+      applyCartDelta(resolvedShop.id, item.id, 1);
     }
-
-    if (activeShopId !== resolvedShop.id) {
-      setActiveShopId(resolvedShop.id);
-      setCustomParchi('');
-      setCart({ [item.id]: 1 });
-    } else if ((cart[item.id] || 0) === 0) {
-      applyCartDelta(item.id, 1);
-    }
-
+    setActiveShopId(resolvedShop.id);
     setScreen('checkout');
     window.scrollTo(0, 0);
   }
 
+  function handleCustomParchiChangeForActiveShop(val: string) {
+    if (!activeShop) return;
+    setParchiByShop((prev) => {
+      const next = { ...prev };
+      if (val.trim().length === 0 && !val) {
+        delete next[activeShop.id];
+      } else {
+        next[activeShop.id] = val;
+      }
+      return next;
+    });
+  }
+
   function handleOpenShopkeeper(openOnboarding = false) {
-    if (activeShopId) {
+    if (activeShopId && myEditableShops.some((s) => s.id === activeShopId)) {
       setEditorShopId(activeShopId);
-    } else if (!editorShopId && shops[0]) {
-      setEditorShopId(shops[0].id);
+    } else if (!editorShopId || !myEditableShops.some((s) => s.id === editorShopId)) {
+      setEditorShopId(myEditableShops[0]?.id || null);
     }
-    setShopkeeperStartOnboarding(openOnboarding || shops.length === 0);
+    setShopkeeperStartOnboarding(openOnboarding || myEditableShops.length === 0);
     setScreen('shopkeeper');
     window.scrollTo(0, 0);
   }
 
   function handleUnlockShop(shopId: string) {
+    const uid = currentUser?.uid;
+    if (!uid) return;
     setUnlockedShops((prev) => {
       if (prev.includes(shopId)) return prev;
       const next = [...prev, shopId];
-      saveUnlockedShops(next);
+      saveUnlockedShops(next, uid);
       return next;
     });
   }
 
   function handleLockShop(shopId: string) {
+    const uid = currentUser?.uid;
     setUnlockedShops((prev) => {
       const next = prev.filter((id) => id !== shopId);
-      saveUnlockedShops(next);
+      saveUnlockedShops(next, uid);
       return next;
     });
   }
 
   function handleLogoutAll() {
     setUnlockedShops([]);
-    saveUnlockedShops([]);
+    saveUnlockedShops([], currentUser?.uid);
     setScreen('home');
     window.scrollTo(0, 0);
   }
@@ -742,18 +1107,9 @@ export default function App() {
       }
       const savedId = await createShopInFirestore(newShop, pin, currentUser.uid);
       void upsertUserProfileInFirestore(currentUser, 'shopkeeper');
-      const enriched: Shop = {
-        ...newShop,
-        id: savedId,
-        pin,
-        ownerUid: currentUser.uid,
-        itemCount: newShop.items.length,
-        source: 'firestore',
-      };
-      persistLocalShops([
-        ...localShops.filter((s) => s.id !== savedId),
-        enriched,
-      ]);
+      persistLocalShops(
+        localShops.filter((s) => s.id !== savedId && s.id !== newShop.id)
+      );
       handleUnlockShop(savedId);
       setEditorShopId(savedId);
       return true;
@@ -767,6 +1123,7 @@ export default function App() {
     updated: Shop,
     newPin?: string
   ): Promise<boolean> {
+    const { pin: _p, pinHash: _h, pinSalt: _s, ...cleanUpdated } = updated;
     if (updated.source === 'firestore' || updated.ownerUid) {
       if (!currentUser) {
         setStorageError(tr.signInRequiredToCreateShop);
@@ -777,15 +1134,10 @@ export default function App() {
         if (isAdmin && !hasRemoteLocations) {
           await seedDefaultLocationsInFirestore();
         }
-        await updateShopDetailsInFirestore(updated, newPin);
-        const nextLocal = localShops.some((s) => s.id === updated.id)
-          ? localShops.map((s) =>
-              s.id === updated.id
-                ? { ...updated, pin: newPin || s.pin }
-                : s
-            )
-          : [...localShops, { ...updated, pin: newPin || updated.pin }];
-        persistLocalShops(nextLocal);
+        await updateShopDetailsInFirestore(cleanUpdated, newPin);
+        if (localShops.some((s) => s.id === updated.id)) {
+          persistLocalShops(localShops.filter((s) => s.id !== updated.id));
+        }
         return true;
       } catch (err) {
         setStorageError(formatFirebaseErrorMessage(err, lang, 'write'));
@@ -793,9 +1145,24 @@ export default function App() {
       }
     }
 
-    const nextLocal = localShops.map((s) =>
-      s.id === updated.id ? { ...updated, pin: newPin || s.pin } : s
-    );
+    let localHashedPatch: { pinHash?: string; pinSalt?: string } = {};
+    if (newPin && /^\d{4,8}$/.test(newPin)) {
+      const hashed = await createHashedPinRecord(newPin);
+      localHashedPatch = { pinHash: hashed.pinHash, pinSalt: hashed.pinSalt };
+    }
+    const nextLocal = localShops.map((s) => {
+      if (s.id !== updated.id) return s;
+      return {
+        ...cleanUpdated,
+        ...(localHashedPatch.pinHash
+          ? localHashedPatch
+          : s.pinHash && s.pinSalt
+            ? { pinHash: s.pinHash, pinSalt: s.pinSalt }
+            : s.pin
+              ? { pin: s.pin }
+              : {}),
+      };
+    });
     return persistLocalShops(nextLocal);
   }
 
@@ -824,8 +1191,19 @@ export default function App() {
     handleLockShop(shopId);
     if (activeShopId === shopId) {
       setActiveShopId(null);
-      setCart({});
     }
+    setCartByShop((prev) => {
+      if (!prev[shopId]) return prev;
+      const next = { ...prev };
+      delete next[shopId];
+      return next;
+    });
+    setParchiByShop((prev) => {
+      if (!prev[shopId]) return prev;
+      const next = { ...prev };
+      delete next[shopId];
+      return next;
+    });
     const remaining = shops.filter((s) => s.id !== shopId);
     setEditorShopId(remaining[0]?.id || null);
   }
@@ -932,7 +1310,7 @@ export default function App() {
 
     let synced = 0;
     const skippedNames: string[] = [];
-    const updatedLocal = [...localShops];
+    const syncedIds = new Set<string>();
 
     try {
       setStorageError(null);
@@ -948,7 +1326,11 @@ export default function App() {
         }
         const pin = /^\d{4,8}$/.test(String(ls.pin || ''))
           ? String(ls.pin)
-          : '1234';
+          : '';
+        if (!pin) {
+          skippedNames.push(ls.name || ls.id);
+          continue;
+        }
         const safeId = sanitizeId(ls.id, `shop-${Date.now().toString(36)}`);
         const shopToUpload: Shop = {
           ...ls,
@@ -956,27 +1338,13 @@ export default function App() {
           whatsapp: normalizedWa,
         };
 
-        const savedId = await createShopInFirestore(
-          shopToUpload,
-          pin,
-          currentUser.uid
-        );
-        const idx = updatedLocal.findIndex((item) => item.id === ls.id);
-        if (idx >= 0) {
-          updatedLocal[idx] = {
-            ...updatedLocal[idx],
-            id: savedId,
-            whatsapp: normalizedWa,
-            pin,
-            ownerUid: currentUser.uid,
-            source: 'firestore',
-          };
-        }
+        await createShopInFirestore(shopToUpload, pin, currentUser.uid);
+        syncedIds.add(ls.id);
         synced += 1;
       }
 
       if (synced > 0) {
-        persistLocalShops(updatedLocal);
+        persistLocalShops(localShops.filter((item) => !syncedIds.has(item.id)));
       }
       return { synced, skippedNames };
     } catch (err) {
@@ -989,9 +1357,7 @@ export default function App() {
   async function handleClearAllShops() {
     if (currentUser) {
       const ownedRemote = firestoreShops.filter(
-        (s) =>
-          s.ownerUid === currentUser.uid ||
-          (currentUser.email === APP_ADMIN_EMAIL && currentUser.emailVerified)
+        (s) => s.ownerUid === currentUser.uid
       );
       for (const s of ownedRemote) {
         try {
@@ -1002,14 +1368,16 @@ export default function App() {
       }
     }
 
-    const empty: Shop[] = [];
-    persistLocalShops(empty);
+    const remainingLocal = localShops.filter(
+      (ls) => ls.draftOwnerUid && ls.draftOwnerUid !== currentUser?.uid
+    );
+    persistLocalShops(remainingLocal);
     setActiveShopId(null);
     setEditorShopId(null);
-    setCart({});
-    setCustomParchi('');
+    setCartByShop({});
+    setParchiByShop({});
     setUnlockedShops([]);
-    saveUnlockedShops([]);
+    saveUnlockedShops([], currentUser?.uid);
     setShopkeeperStartOnboarding(true);
   }
 
@@ -1060,17 +1428,17 @@ export default function App() {
                       ? tr.adminSub
                       : tr.shopkeeperSub;
 
-  const inspectedQty = inspectedProduct
-    ? activeShopId ===
-      (inspectedProduct.shop?.id || inspectedProduct.item.shopId)
-      ? cart[inspectedProduct.item.id] || 0
-      : 0
-    : 0;
+  const inspectedShopId =
+    inspectedProduct?.shop?.id || inspectedProduct?.item.shopId || '';
+  const inspectedQty =
+    inspectedProduct && inspectedShopId
+      ? cartByShop[inspectedShopId]?.[inspectedProduct.item.id] || 0
+      : 0;
 
   // Hide 5-tab mobile bottom nav when ShopScreen sticky checkout bar is active so aggregate sticky height <= 15%
   const showMobileBottomNav = !(
     screen === 'shop' &&
-    (cartStats.count > 0 || customParchi.trim().length > 0)
+    (activeShopCartStats.count > 0 || activeShopParchi.trim().length > 0)
   );
 
   return (
@@ -1095,10 +1463,10 @@ export default function App() {
       )}
 
       {/* Three-Zone Sticky Top Header */}
-      <header className="sticky top-0 z-30 border-b border-stone-200/90 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 md:grid md:h-16 md:grid-cols-[1fr_auto_1fr]">
+      <header className="sticky top-0 z-30 w-full max-w-full border-b border-stone-200/90 bg-white/95 backdrop-blur-md">
+        <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-2 px-3 min-[375px]:gap-2.5 min-[375px]:px-4 sm:px-6 md:grid md:h-16 md:grid-cols-[1fr_auto_1fr] md:gap-4">
           {/* Zone 1: Brand Wordmark / Back Button */}
-          <div className="flex min-w-0 items-center justify-start gap-2.5 shrink-0">
+          <div className="flex min-w-0 flex-1 items-center justify-start gap-1.5 sm:gap-2.5 md:flex-initial md:shrink-0">
             {screen !== 'home' && (
               <button
                 type="button"
@@ -1115,10 +1483,10 @@ export default function App() {
                 setScreen('home');
                 window.scrollTo(0, 0);
               }}
-              className="flex min-w-0 items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus:outline-none"
+              className="flex min-w-0 max-w-full items-center gap-1.5 sm:gap-2.5 text-left whitespace-nowrap md:shrink-0 focus:outline-none"
             >
-              <VillageLogo className="h-8 w-8 shrink-0" />
-              <span className="font-display truncate max-w-[140px] sm:max-w-[230px] text-base font-bold tracking-tight text-[#14532d] sm:text-lg">
+              <VillageLogo className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 shrink-0" />
+              <span className="font-display min-w-0 truncate text-[13px] min-[360px]:text-sm sm:max-w-[230px] sm:text-lg font-bold tracking-tight text-[#14532d]">
                 {screen === 'shop' && activeShop
                   ? activeShop.name
                   : tr.brandName}
@@ -1199,30 +1567,30 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Quick Rides (Mobile) + Language Switch + Cart CTA */}
-          <div className="flex shrink-0 items-center justify-end gap-2">
+          {/* Zone 3: Quick Rides (Mobile) + Language Switch + Notifications + Cart CTA */}
+          <div className="flex shrink-0 items-center justify-end gap-1.5 min-[390px]:gap-2">
             <button
               type="button"
               onClick={() => handleOpenRides(undefined, 'book')}
-              className={`md:hidden inline-flex min-h-[32px] items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
+              className={`md:hidden inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl border px-2 min-[390px]:px-2.5 text-[11px] min-[390px]:text-xs font-bold transition-colors whitespace-nowrap ${
                 screen === 'rides' || screen === 'driver'
                   ? 'border-[#14532d] bg-[#14532d] text-white'
                   : 'border-[#14532d]/25 bg-[#eef6f1] text-[#14532d]'
               }`}
             >
-              <Car className="h-3.5 w-3.5" />
+              <Car className="h-3.5 w-3.5 shrink-0" />
               <span>{tr.navRides}</span>
             </button>
 
             <div
-              className="inline-flex overflow-hidden rounded-xl border border-stone-200 bg-[#f5f8f6] p-0.5"
+              className="inline-flex shrink-0 items-center overflow-hidden rounded-xl border border-stone-200 bg-[#f5f8f6] p-0.5"
               role="group"
               aria-label="Language"
             >
               <button
                 type="button"
                 onClick={() => handleChangeLanguage('en')}
-                className={`min-h-[32px] rounded-lg px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`min-h-[32px] rounded-lg px-2 min-[390px]:px-2.5 text-[11px] min-[390px]:text-xs font-bold transition-colors whitespace-nowrap ${
                   lang === 'en'
                     ? 'bg-[#14532d] text-white shadow-xs'
                     : 'text-stone-600 hover:text-stone-900'
@@ -1233,7 +1601,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleChangeLanguage('bn')}
-                className={`min-h-[32px] rounded-lg px-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`min-h-[32px] rounded-lg px-2 min-[390px]:px-2.5 text-[11px] min-[390px]:text-xs font-bold transition-colors whitespace-nowrap ${
                   lang === 'bn'
                     ? 'bg-[#14532d] text-white shadow-xs'
                     : 'text-stone-600 hover:text-stone-900'
@@ -1245,14 +1613,28 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setNotificationsOpen(true)}
+              aria-label={tr.notificationsTitle}
+              className="relative flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-stone-200 bg-white text-stone-700 transition-colors hover:bg-[#eef6f1] hover:text-[#14532d] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14532d]/30"
+            >
+              <Bell className="h-[18px] w-[18px]" />
+              {unreadNotifCount > 0 && (
+                <span className="font-mono-nums absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-600 px-1 text-[9px] font-bold leading-none text-white">
+                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCartDrawerOpen(true)}
               className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#14532d] px-3.5 text-xs font-bold text-white shadow-xs transition-colors hover:bg-[#0f4022] whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="h-4 w-4" />
               <span>{tr.navCart}</span>
-              {cartStats.count > 0 && (
+              {multiCartTotals.itemCount > 0 && (
                 <span className="font-mono-nums rounded-md bg-white/20 px-1.5 py-0.5 text-[11px]">
-                  {cartStats.count}
+                  {multiCartTotals.itemCount}
                 </span>
               )}
             </button>
@@ -1289,6 +1671,19 @@ export default function App() {
           </div>
         )}
 
+        {toastBanner && (
+          <div
+            role="status"
+            className={`mb-4 rounded-2xl border px-4 py-2.5 text-xs font-semibold ${
+              toastBanner.tone === 'error'
+                ? 'border-red-200 bg-red-50 text-red-700'
+                : 'border-emerald-200 bg-[#eef6f1] text-[#14532d]'
+            }`}
+          >
+            {toastBanner.msg}
+          </div>
+        )}
+
         {storageError && (
           <div className="mb-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">
             {storageError}
@@ -1299,17 +1694,25 @@ export default function App() {
           <HomeScreen
             lang={lang}
             shops={customerShops}
+            allVisibleShops={allVisibleShops}
             marketplaceProducts={marketplaceProducts}
             customCategories={categories}
             homepageConfig={publishedHomepageConfig}
-            activeShopId={activeShopId}
-            cart={cart}
+            cartByShop={cartByShop}
             selectedCategory={selectedCategory}
             districts={effectiveDistricts}
             areas={effectiveAreas}
             selectedLocation={selectedLocation}
             radiusMeters={radiusMeters}
             orderMode={orderMode}
+            userCoords={userCoords}
+            onCoordsDetected={setUserCoords}
+            reviews={reviews}
+            offers={offers}
+            favorites={favorites}
+            favoritesOnly={favoritesOnly}
+            onToggleFavoritesOnly={() => setFavoritesOnly((prev) => !prev)}
+            onToggleFavorite={handleToggleFavorite}
             onSelectLocation={handleSelectLocation}
             onChangeRadiusMeters={handleChangeRadiusMeters}
             onChangeOrderMode={handleChangeOrderMode}
@@ -1328,7 +1731,8 @@ export default function App() {
               const parent =
                 shop ||
                 (item.shopId
-                  ? customerShops.find((s) => s.id === item.shopId)
+                  ? customerShops.find((s) => s.id === item.shopId) ||
+                    allVisibleShops.find((s) => s.id === item.shopId)
                   : undefined);
               setInspectedProduct({ item, shop: parent });
             }}
@@ -1346,6 +1750,7 @@ export default function App() {
           <CategoriesScreen
             lang={lang}
             shops={customerShops}
+            allVisibleShops={allVisibleShops}
             marketplaceProducts={marketplaceProducts}
             customCategories={categories}
             selectedCategory={selectedCategory}
@@ -1353,8 +1758,13 @@ export default function App() {
             districts={effectiveDistricts}
             areas={effectiveAreas}
             selectedLocation={selectedLocation}
-            activeShopId={activeShopId}
-            cart={cart}
+            userCoords={userCoords}
+            onCoordsDetected={setUserCoords}
+            reviews={reviews}
+            offers={offers}
+            favorites={favorites}
+            onToggleFavorite={handleToggleFavorite}
+            cartByShop={cartByShop}
             onSelectLocation={handleSelectLocation}
             onSelectCategory={setSelectedCategory}
             onOpenShop={handleOpenShop}
@@ -1362,7 +1772,8 @@ export default function App() {
               const parent =
                 shop ||
                 (item.shopId
-                  ? customerShops.find((s) => s.id === item.shopId)
+                  ? customerShops.find((s) => s.id === item.shopId) ||
+                    allVisibleShops.find((s) => s.id === item.shopId)
                   : undefined);
               setInspectedProduct({ item, shop: parent });
             }}
@@ -1375,15 +1786,27 @@ export default function App() {
           <ShopScreen
             lang={lang}
             shop={activeShop}
-            cart={cart}
-            customParchi={customParchi}
+            cart={activeShopCart}
+            customParchi={activeShopParchi}
             searchQuery={searchQuery}
             orderMode={orderMode}
+            offers={offers}
+            reviews={reviews}
+            customerOrders={customerOrders}
+            currentUser={currentUser}
+            isAdmin={isAdmin}
+            favorites={favorites}
+            onToggleFavorite={handleToggleFavorite}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
+            onNotify={showToast}
             onChangeOrderMode={handleChangeOrderMode}
             onSearchChange={setSearchQuery}
             onUpdateQty={handleUpdateProductQty}
             onBuyNow={handleBuyNow}
-            onCustomParchiChange={setCustomParchi}
+            onCustomParchiChange={handleCustomParchiChangeForActiveShop}
             onInspectProduct={(item, shop) =>
               setInspectedProduct({ item, shop: shop || activeShop })
             }
@@ -1394,16 +1817,41 @@ export default function App() {
           />
         )}
 
-        {screen === 'checkout' && activeShop && (
+        {screen === 'checkout' && (
           <CheckoutScreen
             lang={lang}
-            shop={activeShop}
-            cart={cart}
-            customParchi={customParchi}
+            shops={shops}
+            cartByShop={cartByShop}
+            parchiByShop={parchiByShop}
             orderMode={orderMode}
+            offers={offers}
             onChangeOrderMode={handleChangeOrderMode}
             currentUser={currentUser}
             onSignInGoogle={handleSignInGoogle}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
+            onOrderComplete={(orderedShopIds) => {
+              setCartByShop((prev) => {
+                const next = { ...prev };
+                for (const sid of orderedShopIds) delete next[sid];
+                return next;
+              });
+              setParchiByShop((prev) => {
+                const next = { ...prev };
+                for (const sid of orderedShopIds) delete next[sid];
+                return next;
+              });
+            }}
+            onTrackOrders={() => {
+              setScreen('orders');
+              window.scrollTo(0, 0);
+            }}
+            onContinueShopping={() => {
+              setScreen('home');
+              window.scrollTo(0, 0);
+            }}
           />
         )}
 
@@ -1412,7 +1860,14 @@ export default function App() {
             lang={lang}
             shops={shops}
             currentUser={currentUser}
+            reviews={reviews}
+            isAdmin={isAdmin}
             onSignInGoogle={handleSignInGoogle}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
+            onNotify={showToast}
             onBrowseMarket={() => {
               setScreen('home');
               window.scrollTo(0, 0);
@@ -1424,6 +1879,7 @@ export default function App() {
           <ProfileScreen
             lang={lang}
             currentUser={currentUser}
+            authRefreshTick={authRefreshTick}
             isAdmin={isAdmin}
             villageLocation={villageLocation}
             districts={effectiveDistricts}
@@ -1431,12 +1887,19 @@ export default function App() {
             selectedLocation={selectedLocation}
             radiusMeters={radiusMeters}
             orderMode={orderMode}
+            favorites={favorites}
+            onOpenShop={handleOpenShop}
             onChangeLanguage={handleChangeLanguage}
             onChangeVillageLocation={handleChangeVillageLocation}
             onSelectLocation={handleSelectLocation}
             onChangeRadiusMeters={handleChangeRadiusMeters}
             onChangeOrderMode={handleChangeOrderMode}
             onSignInGoogle={handleSignInGoogle}
+            onSignInEmail={handleSignInEmail}
+            onSignUpEmail={handleSignUpEmail}
+            onResetPassword={handleResetPassword}
+            onResendVerification={handleResendVerification}
+            onRefreshAuthUser={handleRefreshAuthUser}
             onSignOutGoogle={handleSignOutGoogle}
             onOpenOrders={() => {
               setScreen('orders');
@@ -1463,6 +1926,10 @@ export default function App() {
             initialCategoryId={rideInitialCategoryId}
             initialSubTab={rideInitialSubTab}
             onSignInGoogle={handleSignInGoogle}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
             onOpenDriverPortal={handleOpenDriverPortal}
             onRequestConfirm={(req) => setConfirmState(req)}
           />
@@ -1474,6 +1941,10 @@ export default function App() {
             currentUser={currentUser}
             vehicleCategories={vehicleCategories}
             onSignInGoogle={handleSignInGoogle}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
             onRequestConfirm={(req) => setConfirmState(req)}
           />
         )}
@@ -1483,6 +1954,7 @@ export default function App() {
             lang={lang}
             shops={shops}
             categories={categories}
+            offers={offers}
             districts={effectiveDistricts}
             areas={effectiveAreas}
             selectedLocation={selectedLocation}
@@ -1492,13 +1964,28 @@ export default function App() {
             initialShowOnboarding={shopkeeperStartOnboarding}
             currentUser={currentUser}
             isAdmin={isAdmin}
+            adminOwnerEmailByUid={adminOwnerEmailByUid}
             localOnlyCount={localOnlyShops.length}
             onSignInGoogle={handleSignInGoogle}
+            onOpenProfile={() => {
+              setScreen('profile');
+              window.scrollTo(0, 0);
+            }}
             onSignOutGoogle={handleSignOutGoogle}
             onSyncLocalShops={handleSyncLocalShops}
             onSelectEditorShop={setEditorShopId}
             onUnlockShop={handleUnlockShop}
             onLockShop={handleLockShop}
+            onOpenNotifications={() => setNotificationsOpen(true)}
+            onShopPinResetSuccess={(shopId) => {
+              handleLockShop(shopId);
+              const nextLocal = localShops.map((s) => {
+                if (s.id !== shopId) return s;
+                const { pin: _p, pinHash: _h, pinSalt: _s, ...rest } = s;
+                return rest;
+              });
+              persistLocalShops(nextLocal);
+            }}
             onLogoutAll={handleLogoutAll}
             onCreateShop={handleCreateShop}
             onUpdateShopDetails={handleUpdateShopDetails}
@@ -1589,17 +2076,25 @@ export default function App() {
                 <HomeScreen
                   lang={lang}
                   shops={customerShops}
+                  allVisibleShops={allVisibleShops}
                   marketplaceProducts={marketplaceProducts}
                   customCategories={categories}
                   homepageConfig={previewHomepageConfig}
-                  activeShopId={activeShopId}
-                  cart={cart}
+                  cartByShop={cartByShop}
                   selectedCategory={selectedCategory}
                   districts={effectiveDistricts}
                   areas={effectiveAreas}
                   selectedLocation={selectedLocation}
                   radiusMeters={radiusMeters}
                   orderMode={orderMode}
+                  userCoords={userCoords}
+                  onCoordsDetected={setUserCoords}
+                  reviews={reviews}
+                  offers={offers}
+                  favorites={favorites}
+                  favoritesOnly={favoritesOnly}
+                  onToggleFavoritesOnly={() => setFavoritesOnly((prev) => !prev)}
+                  onToggleFavorite={handleToggleFavorite}
                   onSelectLocation={handleSelectLocation}
                   onChangeRadiusMeters={handleChangeRadiusMeters}
                   onChangeOrderMode={handleChangeOrderMode}
@@ -1626,7 +2121,8 @@ export default function App() {
                     const parent =
                       shop ||
                       (item.shopId
-                        ? customerShops.find((s) => s.id === item.shopId)
+                        ? customerShops.find((s) => s.id === item.shopId) ||
+                          allVisibleShops.find((s) => s.id === item.shopId)
                         : undefined);
                     setInspectedProduct({ item, shop: parent });
                   }}
@@ -1666,6 +2162,9 @@ export default function App() {
                 publishedHomepageConfig={publishedHomepageConfig}
                 transportSettings={transportSettings}
                 vehicleCategories={vehicleCategories}
+                offers={offers}
+                reviews={reviews}
+                onNotify={showToast}
                 onOpenHomepagePreview={(draftCfg) => {
                   setPreviewHomepageConfig(draftCfg);
                   window.scrollTo(0, 0);
@@ -1738,9 +2237,9 @@ export default function App() {
             >
               <div className="relative">
                 <ShoppingBag className="h-5 w-5" />
-                {cartStats.count > 0 && (
+                {multiCartTotals.itemCount > 0 && (
                   <span className="font-mono-nums absolute -right-2.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#14532d] px-1 text-[9px] font-bold text-white">
-                    {cartStats.count}
+                    {multiCartTotals.itemCount}
                   </span>
                 )}
               </div>
@@ -1789,6 +2288,19 @@ export default function App() {
         item={inspectedProduct?.item || null}
         shop={inspectedProduct?.shop || null}
         qty={inspectedQty}
+        offers={offers}
+        reviews={reviews}
+        customerOrders={customerOrders}
+        currentUser={currentUser}
+        isAdmin={isAdmin}
+        favorites={favorites}
+        onToggleFavorite={handleToggleFavorite}
+        onOpenProfile={() => {
+          setInspectedProduct(null);
+          setScreen('profile');
+          window.scrollTo(0, 0);
+        }}
+        onNotify={showToast}
         onClose={() => setInspectedProduct(null)}
         onUpdateQty={handleUpdateProductQty}
         onBuyNow={handleBuyNow}
@@ -1799,16 +2311,29 @@ export default function App() {
       <CartDrawer
         open={cartDrawerOpen}
         lang={lang}
-        shop={activeShop}
-        cart={cart}
-        customParchi={customParchi}
+        shops={shops}
+        cartByShop={cartByShop}
+        parchiByShop={parchiByShop}
         orderMode={orderMode}
+        offers={offers}
         onChangeOrderMode={handleChangeOrderMode}
         onClose={() => setCartDrawerOpen(false)}
         onUpdateQty={handleUpdateProductQty}
-        onClearCart={() => {
-          setCart({});
-          setCustomParchi('');
+        onClearShopCart={(shopId) => {
+          setCartByShop((prev) => {
+            const next = { ...prev };
+            delete next[shopId];
+            return next;
+          });
+          setParchiByShop((prev) => {
+            const next = { ...prev };
+            delete next[shopId];
+            return next;
+          });
+        }}
+        onClearAllCart={() => {
+          setCartByShop({});
+          setParchiByShop({});
         }}
         onProceedCheckout={() => {
           setScreen('checkout');
@@ -1818,6 +2343,24 @@ export default function App() {
           setScreen('home');
           window.scrollTo(0, 0);
         }}
+      />
+
+      {/* In-App Notifications Drawer */}
+      <NotificationsDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        lang={lang}
+        userId={currentUser?.uid}
+        notifications={notifications}
+        onNavigateScreen={(targetScreen) => {
+          if (targetScreen === 'rides') {
+            handleOpenRides(undefined, 'history');
+          } else {
+            setScreen(targetScreen);
+            window.scrollTo(0, 0);
+          }
+        }}
+        onNotify={showToast}
       />
 
       {/* Confirm Modal */}

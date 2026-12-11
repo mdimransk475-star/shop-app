@@ -406,12 +406,15 @@ export function AdminTransportPanel({
 
   async function handleUploadCategoryImage(catId: string, file?: File) {
     if (!file) return;
+    const currentCat = categoryEdits[catId];
+    if (!currentCat) return;
     const errMsg = validateProductImageFile(file, lang);
     if (errMsg) {
       setBanner({ type: 'error', message: errMsg });
       return;
     }
     setBusyId(`img-${catId}`);
+    setBanner(null);
     try {
       const uploaded = await uploadTransportAssetToStorage({
         file,
@@ -419,25 +422,44 @@ export function AdminTransportPanel({
         categoryId: catId,
         lang,
       });
+      const updatedCat: VehicleCategory = {
+        ...currentCat,
+        imageUrl: uploaded.url,
+        imageStoragePath: uploaded.storagePath,
+      };
       setCategoryEdits((prev) => ({
         ...prev,
-        [catId]: {
-          ...prev[catId],
-          imageUrl: uploaded.url,
-          imageStoragePath: uploaded.storagePath,
-        },
+        [catId]: updatedCat,
       }));
+      await saveVehicleCategoryInFirestore(updatedCat);
+      setBanner({
+        type: 'success',
+        message: `Uploaded and saved photo for "${currentCat.name}" across the marketplace.`,
+      });
     } catch (err) {
       if (isStorageBucketMissingError(err)) {
-        const compact = await compressImageFile(file, 480, 0.72);
-        setCategoryEdits((prev) => ({
-          ...prev,
-          [catId]: {
-            ...prev[catId],
+        try {
+          const compact = await compressImageFile(file, 480, 0.72);
+          const updatedCat: VehicleCategory = {
+            ...currentCat,
             imageUrl: compact,
             imageStoragePath: '',
-          },
-        }));
+          };
+          setCategoryEdits((prev) => ({
+            ...prev,
+            [catId]: updatedCat,
+          }));
+          await saveVehicleCategoryInFirestore(updatedCat);
+          setBanner({
+            type: 'success',
+            message: `Saved compact photo for "${currentCat.name}".`,
+          });
+        } catch (saveErr) {
+          setBanner({
+            type: 'error',
+            message: formatFirebaseErrorMessage(saveErr, lang, 'upload'),
+          });
+        }
       } else {
         setBanner({
           type: 'error',
@@ -1075,7 +1097,14 @@ export function AdminTransportPanel({
         <div className="space-y-4">
           {Object.values(categoryEdits)
             .sort((a, b) => a.sortOrder - b.sortOrder)
-            .map((cat) => (
+            .map((cat) => {
+              const catVehicles = vehicles.filter((v) => v.vehicleType === cat.id);
+              const approvedInCat = catVehicles.filter((v) => v.approvalStatus === 'approved').length;
+              const onlineInCat = catVehicles.filter((v) => v.approvalStatus === 'approved' && v.isAvailable).length;
+              const fallbackImg =
+                DEFAULT_VEHICLE_CATEGORIES.find((d) => d.id === cat.id)?.imageUrl ||
+                DEFAULT_VEHICLE_CATEGORIES[0].imageUrl;
+              return (
               <div
                 key={cat.id}
                 className="rounded-2xl border border-stone-200 bg-white p-4 space-y-3"
@@ -1083,9 +1112,15 @@ export function AdminTransportPanel({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <img
-                      src={cat.imageUrl}
+                      src={cat.imageUrl || fallbackImg}
                       alt={cat.name}
-                      className="h-14 w-20 rounded-xl border border-stone-200 object-cover"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== fallbackImg) {
+                          e.currentTarget.src = fallbackImg;
+                        }
+                      }}
+                      className="h-14 w-20 rounded-xl border border-stone-200 object-cover bg-[#eef6f1]"
                     />
                     <div>
                       <p className="text-sm font-bold text-stone-900">
@@ -1094,11 +1129,14 @@ export function AdminTransportPanel({
                           ({cat.id})
                         </span>
                       </p>
+                      <p className="font-mono-nums text-[11px] font-semibold text-stone-500">
+                        Registered: {catVehicles.length} · Approved: {approvedInCat} · Online: {onlineInCat}
+                      </p>
                       <label className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[11px] font-bold text-[#14532d] hover:underline">
                         <Camera className="h-3.5 w-3.5" />
                         <span>
                           {busyId === `img-${cat.id}`
-                            ? 'Uploading...'
+                            ? 'Uploading & saving...'
                             : 'Change Vehicle Photo'}
                         </span>
                         <input
@@ -1260,7 +1298,8 @@ export function AdminTransportPanel({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
 
           {/* Add New Vehicle Category */}
           <div className="rounded-2xl border border-dashed border-stone-300 bg-[#f8faf8] p-4 space-y-3">

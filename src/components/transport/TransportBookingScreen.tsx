@@ -15,11 +15,16 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { DEFAULT_MAP_CENTER, STORAGE_KEYS } from '../../config/appConfig';
+import {
+  DEFAULT_MAP_CENTER,
+  DEFAULT_VEHICLE_CATEGORIES,
+  STORAGE_KEYS,
+} from '../../config/appConfig';
 import { formatFirebaseErrorMessage } from '../../firebase';
 import { getTranslator, translateRideStatus } from '../../i18n/translations';
+import { sendInAppNotificationSafe } from '../../services/marketplaceExtrasService';
 import {
-  calculateEstimatedFare,
+  calculateDriverVehicleFare,
   cancelRideBookingInFirestore,
   canCustomerCancelRide,
   createRideBookingInFirestore,
@@ -50,6 +55,7 @@ interface TransportBookingScreenProps {
   initialCategoryId?: string | null;
   initialSubTab?: 'book' | 'history';
   onSignInGoogle: () => Promise<void>;
+  onOpenProfile?: () => void;
   onOpenDriverPortal: () => void;
   onRequestConfirm: (opts: {
     message: string;
@@ -68,6 +74,7 @@ export function TransportBookingScreen({
   initialCategoryId,
   initialSubTab = 'book',
   onSignInGoogle,
+  onOpenProfile,
   onOpenDriverPortal,
   onRequestConfirm,
 }: TransportBookingScreenProps) {
@@ -144,10 +151,19 @@ export function TransportBookingScreen({
   }, [enabledCategories, selectedCatId]);
 
   useEffect(() => {
+    setCustomerName(
+      localStorage.getItem(STORAGE_KEYS.CUST_NAME) ||
+        currentUser?.displayName ||
+        ''
+    );
+    setCustomerPhone(localStorage.getItem(STORAGE_KEYS.CUST_PHONE) || '');
+    setPickupAddress(localStorage.getItem(STORAGE_KEYS.CUST_LANDMARK) || '');
+
     if (!currentUser) {
       setMyRides([]);
       return;
     }
+    setMyRides([]);
     const unsub = subscribeCustomerRideBookings(
       currentUser.uid,
       (list) => setMyRides(list),
@@ -158,7 +174,7 @@ export function TransportBookingScreen({
         })
     );
     return unsub;
-  }, [currentUser, lang]);
+  }, [currentUser?.uid, currentUser?.displayName, lang]);
 
   const activeCategory = useMemo(
     () =>
@@ -168,7 +184,7 @@ export function TransportBookingScreen({
     [enabledCategories, selectedCatId]
   );
 
-  const matchingAvailableVehicles = useMemo(
+  const matchingApprovedVehicles = useMemo(
     () =>
       availableVehicles.filter(
         (v) => v.vehicleType === (activeCategory?.id || selectedCatId)
@@ -176,10 +192,38 @@ export function TransportBookingScreen({
     [availableVehicles, activeCategory, selectedCatId]
   );
 
+  const selectedVehicle = useMemo(
+    () =>
+      matchingApprovedVehicles.find((v) => v.id === preferredVehicleId) || null,
+    [matchingApprovedVehicles, preferredVehicleId]
+  );
+
+  const effectiveMaxPassengers = useMemo(
+    () =>
+      Math.max(
+        1,
+        Math.min(
+          activeCategory?.maxPassengers || 8,
+          selectedVehicle?.seats || activeCategory?.maxPassengers || 8
+        )
+      ),
+    [activeCategory, selectedVehicle]
+  );
+
+  useEffect(() => {
+    if (passengers > effectiveMaxPassengers) {
+      setPassengers(effectiveMaxPassengers);
+    }
+  }, [passengers, effectiveMaxPassengers]);
+
   const fareCalc = useMemo(() => {
     if (!activeCategory || !routeMetrics) return null;
-    return calculateEstimatedFare(routeMetrics.distanceKm, activeCategory);
-  }, [activeCategory, routeMetrics]);
+    return calculateDriverVehicleFare(
+      routeMetrics.distanceKm,
+      activeCategory,
+      selectedVehicle
+    );
+  }, [activeCategory, routeMetrics, selectedVehicle]);
 
   async function handleConfirmBooking(e: React.FormEvent) {
     e.preventDefault();
@@ -248,7 +292,11 @@ export function TransportBookingScreen({
       durationMinutes: 6,
       source: 'estimated' as const,
     };
-    const fare = calculateEstimatedFare(metrics.distanceKm, activeCategory);
+    const fare = calculateDriverVehicleFare(
+      metrics.distanceKm,
+      activeCategory,
+      selectedVehicle
+    );
 
     setBusy(true);
     setBanner(null);
@@ -281,11 +329,25 @@ export function TransportBookingScreen({
         durationMinutes: metrics.durationMinutes,
         estimatedFare: fare.estimatedFare,
         fareSummary: fare.fareSummary,
-        passengers: Math.max(1, Math.min(activeCategory.maxPassengers, passengers)),
+        passengers: Math.max(1, Math.min(effectiveMaxPassengers, passengers)),
         scheduleMode,
         scheduledFor: scheduleMode === 'later' ? scheduledFor : '',
         notes: notes.trim(),
       });
+
+      if (selectedVehicle?.driverUid && selectedVehicle.driverUid !== currentUser.uid) {
+        void sendInAppNotificationSafe({
+          recipientUid: selectedVehicle.driverUid,
+          actorUid: currentUser.uid,
+          category: 'ride',
+          title: `New Ride Request (${id})`,
+          titleBn: `নতুন রাইড রিকোয়েস্ট (${id})`,
+          message: `${cleanName} requested ${selectedVehicle.modelName}: ${cleanPickupLabel} → ${cleanDestLabel} (Est. ₹${fare.estimatedFare}).`,
+          messageBn: `${cleanName} আপনার গাড়ি (${selectedVehicle.regNumber}) রিকোয়েস্ট করেছেন: ${cleanPickupLabel} → ${cleanDestLabel} (আনুমানিক ₹${fare.estimatedFare})।`,
+          targetScreen: 'driver',
+          targetEntityId: id,
+        });
+      }
 
       setBanner({
         type: 'success',
@@ -401,9 +463,14 @@ export function TransportBookingScreen({
             <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {enabledCategories.map((cat) => {
                 const selected = activeCategory?.id === cat.id;
-                const onlineCount = availableVehicles.filter(
+                const catVehicles = availableVehicles.filter(
                   (v) => v.vehicleType === cat.id
-                ).length;
+                );
+                const onlineCount = catVehicles.filter((v) => v.isAvailable).length;
+                const totalCount = catVehicles.length;
+                const fallbackCatImg =
+                  DEFAULT_VEHICLE_CATEGORIES.find((d) => d.id === cat.id)?.imageUrl ||
+                  DEFAULT_VEHICLE_CATEGORIES[0].imageUrl;
                 return (
                   <button
                     key={cat.id}
@@ -423,24 +490,36 @@ export function TransportBookingScreen({
                   >
                     <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#eef6f1]">
                       <img
-                        src={cat.imageUrl}
+                        src={cat.imageUrl || fallbackCatImg}
                         alt={cat.name}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          if (e.currentTarget.src !== fallbackCatImg) {
+                            e.currentTarget.src = fallbackCatImg;
+                          }
+                        }}
                         className="h-full w-full object-cover"
                       />
                       <span
                         className={`font-mono-nums absolute right-2 top-2 rounded-md px-2 py-0.5 text-[10px] font-bold ${
                           onlineCount > 0
                             ? 'bg-[#14532d] text-white'
-                            : 'bg-white/90 text-stone-700'
+                            : totalCount > 0
+                              ? 'bg-stone-800/85 text-white'
+                              : 'bg-white/90 text-stone-700'
                         }`}
                       >
                         {onlineCount > 0
                           ? lang === 'bn'
-                            ? `${onlineCount}টি অনলাইন`
-                            : `${onlineCount} Online`
-                          : lang === 'bn'
-                            ? 'অন-ডিমান্ড'
-                            : 'On Request'}
+                            ? `${onlineCount}টি অনলাইন / ${totalCount}টি`
+                            : `${onlineCount} Online · ${totalCount} Total`
+                          : totalCount > 0
+                            ? lang === 'bn'
+                              ? `${totalCount}টি অফলাইন`
+                              : `${totalCount} Registered (Offline)`
+                            : lang === 'bn'
+                              ? 'অন-ডিমান্ড'
+                              : 'On Request'}
                       </span>
                     </div>
                     <div className="flex flex-1 flex-col justify-between p-3">
@@ -552,69 +631,195 @@ export function TransportBookingScreen({
             </div>
           </section>
 
-          {/* Step 3: Available Real Vehicles Showcase (Zero Fake Drivers) */}
+          {/* Step 3: Approved Vehicles Showcase & Driver Fare Comparison */}
           <section className="rounded-3xl border border-stone-200/90 bg-white p-4 shadow-[0_2px_10px_rgba(17,28,22,0.04)] sm:p-5 space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="font-display text-base font-bold text-stone-900 sm:text-lg">
-                {lang === 'bn'
-                  ? '৩. উপলব্ধ গাড়ি ও ছবি'
-                  : '3. Available Verified Vehicles'}
-              </h2>
-              <span className="font-mono-nums text-xs font-semibold text-[#14532d]">
-                {matchingAvailableVehicles.length}{' '}
-                {lang === 'bn' ? 'টি গাড়ি অনলাইন' : 'vehicles online'}
-              </span>
-            </div>
+            {(() => {
+              const onlineMatching = matchingApprovedVehicles.filter((v) => v.isAvailable).length;
+              const compareKm = routeMetrics?.distanceKm || 2;
+              const faresById = new Map<string, ReturnType<typeof calculateDriverVehicleFare>>();
+              let minFare = Infinity;
+              if (activeCategory) {
+                for (const v of matchingApprovedVehicles) {
+                  const res = calculateDriverVehicleFare(compareKm, activeCategory, v);
+                  faresById.set(v.id, res);
+                  if (res.estimatedFare < minFare) minFare = res.estimatedFare;
+                }
+              }
+              const catFallbackImg =
+                DEFAULT_VEHICLE_CATEGORIES.find((d) => d.id === activeCategory?.id)
+                  ?.imageUrl || DEFAULT_VEHICLE_CATEGORIES[0].imageUrl;
 
-            {matchingAvailableVehicles.length === 0 ? (
-              <div className="rounded-2xl border border-stone-200 bg-[#f7faf8] p-4 text-xs text-stone-600">
-                {lang === 'bn'
-                  ? 'এই মুহূর্তে কোনো লাইভ ড্রাইভার অনলাইন নেই, তবে আপনি বুকিং রিকোয়েস্ট পাঠালে অনুমোদিত ড্রাইভার সাথে সাথে গ্রহণ করতে পারবেন।'
-                  : 'No vehicles in this category are marked online right this second, but your booking request will alert approved drivers immediately.'}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {matchingAvailableVehicles.map((v) => {
-                  const chosen = preferredVehicleId === v.id;
-                  return (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() =>
-                        setPreferredVehicleId((prev) =>
-                          prev === v.id ? '' : v.id
-                        )
-                      }
-                      className={`flex items-center gap-3 rounded-2xl border p-3 text-left transition-all ${
-                        chosen
-                          ? 'border-[#14532d] bg-[#eef6f1] ring-2 ring-[#14532d]/20'
-                          : 'border-stone-200 bg-white hover:border-[#14532d]/45'
-                      }`}
-                    >
-                      <div className="h-16 w-20 shrink-0 overflow-hidden rounded-xl bg-[#eef6f1]">
-                        <img
-                          src={v.photoUrl || activeCategory?.imageUrl || ''}
-                          alt={v.modelName}
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-bold text-stone-900">
-                          {v.modelName}
-                        </p>
-                        <p className="font-mono-nums text-xs font-bold text-[#14532d]">
-                          {v.regNumber}
-                        </p>
-                        <p className="truncate text-[11px] text-stone-500">
-                          {v.driverDisplayName} · {v.seats}{' '}
-                          {lang === 'bn' ? 'সিট' : 'seats'}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+              return (
+                <>
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-base font-bold text-stone-900 sm:text-lg">
+                        {lang === 'bn'
+                          ? '৩. অনুমোদিত গাড়ি, ড্রাইভার ও ভাড়ার তুলনা'
+                          : '3. Approved Vehicles & Driver Fare Comparison'}
+                      </h2>
+                      <p className="text-[11px] text-stone-500">
+                        {lang === 'bn'
+                          ? 'পছন্দমতো গাড়ি নির্বাচন করুন অথবা সবার জন্য ওপেন রিকোয়েস্ট পাঠান।'
+                          : `Showing all approved vehicles (${compareKm} km fare comparison). Select a preferred driver or leave unselected for any driver.`}
+                      </p>
+                    </div>
+                    <span className="font-mono-nums text-xs font-semibold text-[#14532d]">
+                      {onlineMatching} {lang === 'bn' ? 'অনলাইন' : 'Online'} ·{' '}
+                      {matchingApprovedVehicles.length}{' '}
+                      {lang === 'bn' ? 'টি অনুমোদিত গাড়ি' : 'Approved'}
+                    </span>
+                  </div>
+
+                  {matchingApprovedVehicles.length === 0 ? (
+                    <div className="rounded-2xl border border-stone-200 bg-[#f7faf8] p-4 text-xs text-stone-600">
+                      {lang === 'bn'
+                        ? 'এই ক্যাটাগরিতে এখনও কোনো অনুমোদিত গাড়ি যুক্ত হয়নি, তবে রিকোয়েস্ট পাঠালে অ্যাডমিন/ড্রাইভার দেখতে পাবেন।'
+                        : 'No approved vehicles registered in this category yet. You can still submit a booking request.'}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {matchingApprovedVehicles.map((v) => {
+                        const chosen = preferredVehicleId === v.id;
+                        const cleanPhone = (v.driverPhone || '').replace(/\D/g, '').slice(-10);
+                        const hasPhone = /^\d{10}$/.test(cleanPhone);
+                        const vFare = faresById.get(v.id);
+                        const isLowest =
+                          matchingApprovedVehicles.length > 1 &&
+                          vFare &&
+                          vFare.estimatedFare === minFare;
+                        return (
+                          <div
+                            key={v.id}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() =>
+                              setPreferredVehicleId((prev) =>
+                                prev === v.id ? '' : v.id
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setPreferredVehicleId((prev) =>
+                                  prev === v.id ? '' : v.id
+                                );
+                              }
+                            }}
+                            className={`flex flex-col justify-between gap-2.5 rounded-2xl border p-3.5 text-left transition-all cursor-pointer ${
+                              chosen
+                                ? 'border-[#14532d] bg-[#eef6f1] ring-2 ring-[#14532d]/20'
+                                : 'border-stone-200 bg-white hover:border-[#14532d]/45'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3">
+                              <div className="h-16 w-20 shrink-0 overflow-hidden rounded-xl bg-[#eef6f1] border border-stone-200/80">
+                                <img
+                                  src={v.photoUrl || activeCategory?.imageUrl || catFallbackImg}
+                                  alt={v.modelName}
+                                  referrerPolicy="no-referrer"
+                                  onError={(e) => {
+                                    if (e.currentTarget.src !== catFallbackImg) {
+                                      e.currentTarget.src = catFallbackImg;
+                                    }
+                                  }}
+                                  className="h-full w-full object-cover"
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center justify-between gap-1">
+                                  <span
+                                    className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                      v.isAvailable
+                                        ? 'bg-[#14532d] text-white'
+                                        : 'bg-stone-200 text-stone-700'
+                                    }`}
+                                  >
+                                    {v.isAvailable
+                                      ? lang === 'bn'
+                                        ? 'অনলাইন'
+                                        : 'ONLINE'
+                                      : lang === 'bn'
+                                        ? 'অফলাইন'
+                                        : 'OFFLINE'}
+                                  </span>
+                                  {isLowest && (
+                                    <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                      {lang === 'bn' ? 'সর্বনিম্ন ভাড়া' : 'Lowest Fare'}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="truncate text-sm font-bold text-stone-900">
+                                  {v.modelName}
+                                </p>
+                                <p className="font-mono-nums text-xs font-bold text-[#14532d]">
+                                  {v.regNumber}
+                                </p>
+                                <p className="truncate text-[11px] text-stone-500">
+                                  {v.driverDisplayName} · {v.seats}{' '}
+                                  {lang === 'bn' ? 'সিট' : 'seats'}
+                                </p>
+                              </div>
+                            </div>
+
+                            {vFare && (
+                              <div className="rounded-xl border border-stone-200/80 bg-[#f8faf8] px-2.5 py-2 text-[11px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-stone-600">
+                                    {compareKm} km {lang === 'bn' ? 'আনুমানিক' : 'Est.'}
+                                  </span>
+                                  <span className="font-mono-nums text-sm font-extrabold text-[#14532d]">
+                                    ₹{vFare.estimatedFare}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 truncate text-[10px] text-stone-500">
+                                  ₹{vFare.baseFareUsed} + ₹{vFare.perKmRateUsed}/km
+                                  {vFare.extraChargeAmount > 0
+                                    ? ` + ₹${vFare.extraChargeAmount} ${vFare.extraChargeLabel || 'extra'}`
+                                    : ''}
+                                </p>
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              {hasPhone ? (
+                                <a
+                                  href={`tel:+91${cleanPhone}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[#14532d] bg-white px-3 text-[11px] font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                                >
+                                  <Phone className="h-3 w-3" />
+                                  <span>{lang === 'bn' ? 'ড্রাইভারকে কল' : 'Call Driver'}</span>
+                                </a>
+                              ) : (
+                                <span className="text-[10px] text-stone-400">
+                                  {lang === 'bn'
+                                    ? 'অ্যাকসেপ্টের পর কল নম্বর দেখাবে'
+                                    : 'Phone shown on accept'}
+                                </span>
+                              )}
+                              <span
+                                className={`text-[11px] font-bold ${
+                                  chosen ? 'text-[#14532d]' : 'text-stone-500'
+                                }`}
+                              >
+                                {chosen
+                                  ? lang === 'bn'
+                                    ? 'নির্বাচিত ✓'
+                                    : 'Selected ✓'
+                                  : lang === 'bn'
+                                    ? 'বাছাই করুন'
+                                    : 'Select'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </section>
 
           {/* Step 4: Passengers, Timing (Now / Later) & Passenger Details + Fare Breakdown */}
@@ -630,6 +835,11 @@ export function TransportBookingScreen({
               <div>
                 <label className="mb-1 block text-xs font-semibold text-stone-700">
                   {lang === 'bn' ? 'যাত্রী সংখ্যা' : 'Passenger Count'}
+                  {selectedVehicle && (
+                    <span className="ml-1 text-[10px] font-normal text-stone-500">
+                      (max {effectiveMaxPassengers} seats)
+                    </span>
+                  )}
                 </label>
                 <div className="flex items-center gap-2">
                   <button
@@ -640,13 +850,13 @@ export function TransportBookingScreen({
                     −
                   </button>
                   <span className="font-mono-nums flex-1 text-center text-base font-extrabold text-stone-900">
-                    {passengers} / {activeCategory?.maxPassengers || 4}
+                    {passengers} / {effectiveMaxPassengers}
                   </span>
                   <button
                     type="button"
                     onClick={() =>
                       setPassengers((p) =>
-                        Math.min(activeCategory?.maxPassengers || 8, p + 1)
+                        Math.min(effectiveMaxPassengers, p + 1)
                       )
                     }
                     className="h-10 w-10 rounded-xl border border-stone-300 bg-white text-base font-bold text-stone-800 hover:bg-stone-50"
@@ -788,16 +998,27 @@ export function TransportBookingScreen({
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4">
                 <p className="text-xs font-bold text-amber-900">
                   {lang === 'bn'
-                    ? 'রাইড বুক করতে এবং লাইভ ড্রাইভার ট্র্যাকিং পেতে Google দিয়ে সাইন ইন করুন।'
-                    : 'Sign in with Google to confirm your ride booking and track your driver live.'}
+                    ? 'রাইড বুক করতে এবং লাইভ ড্রাইভার ট্র্যাকিং পেতে সাইন ইন করুন।'
+                    : 'Sign in to confirm your ride booking and track your driver live.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={onSignInGoogle}
-                  className="min-h-[42px] rounded-xl bg-[#14532d] px-5 text-xs font-bold text-white hover:bg-[#0f4022]"
-                >
-                  {tr.signInGoogleBtn}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onSignInGoogle}
+                    className="min-h-[42px] rounded-xl bg-[#14532d] px-5 text-xs font-bold text-white hover:bg-[#0f4022]"
+                  >
+                    {tr.signInGoogleBtn}
+                  </button>
+                  {onOpenProfile && (
+                    <button
+                      type="button"
+                      onClick={onOpenProfile}
+                      className="min-h-[42px] rounded-xl border border-amber-300 bg-white px-4 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                    >
+                      {tr.emailSignInTab} / {tr.forgotPasswordLink}
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <button
@@ -832,16 +1053,27 @@ export function TransportBookingScreen({
             <div className="rounded-3xl border border-stone-200 bg-white p-8 text-center">
               <p className="text-sm font-semibold text-stone-700">
                 {lang === 'bn'
-                  ? 'আপনার রাইডের ইতিহাস দেখতে Google দিয়ে সাইন ইন করুন।'
-                  : 'Sign in with Google to view and track your ride bookings.'}
+                  ? 'আপনার রাইডের ইতিহাস দেখতে সাইন ইন করুন।'
+                  : 'Sign in to view and track your ride bookings.'}
               </p>
-              <button
-                type="button"
-                onClick={onSignInGoogle}
-                className="mt-4 min-h-[42px] rounded-xl bg-[#14532d] px-5 text-xs font-bold text-white hover:bg-[#0f4022]"
-              >
-                {tr.signInGoogleBtn}
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  className="min-h-[42px] rounded-xl bg-[#14532d] px-5 text-xs font-bold text-white hover:bg-[#0f4022]"
+                >
+                  {tr.signInGoogleBtn}
+                </button>
+                {onOpenProfile && (
+                  <button
+                    type="button"
+                    onClick={onOpenProfile}
+                    className="min-h-[42px] rounded-xl border border-stone-300 bg-white px-4 text-xs font-bold text-[#14532d] hover:bg-[#eef6f1]"
+                  >
+                    {tr.emailSignInTab} / {tr.forgotPasswordLink}
+                  </button>
+                )}
+              </div>
             </div>
           ) : myRides.length === 0 ? (
             <div className="rounded-3xl border border-stone-200 bg-white p-8 text-center">
@@ -1023,6 +1255,19 @@ export function TransportBookingScreen({
                                   'customer',
                                   'Cancelled by customer'
                                 );
+                                if (ride.driverUid && currentUser) {
+                                  void sendInAppNotificationSafe({
+                                    recipientUid: ride.driverUid,
+                                    actorUid: currentUser.uid,
+                                    category: 'ride',
+                                    title: `Ride Cancelled (${ride.bookingId})`,
+                                    titleBn: `রাইড বাতিল (${ride.bookingId})`,
+                                    message: `${ride.customerName} cancelled booking ${ride.bookingId}.`,
+                                    messageBn: `${ride.customerName} বুকিং ${ride.bookingId} বাতিল করেছেন।`,
+                                    targetScreen: 'driver',
+                                    targetEntityId: ride.bookingId,
+                                  });
+                                }
                               } catch (err) {
                                 setBanner({
                                   type: 'error',

@@ -1,13 +1,35 @@
 import { useEffect, useState } from 'react';
-import { ImageOff, Minus, Plus, ShoppingBag, Zap } from 'lucide-react';
+import {
+  Heart,
+  ImageOff,
+  Minus,
+  Plus,
+  ShoppingBag,
+  Star,
+  Zap,
+} from 'lucide-react';
 import { getTranslator } from '../i18n/translations';
-import { Language, ProductItem, Shop } from '../types/parchi';
+import { buildFavoriteId } from '../services/marketplaceExtrasService';
+import {
+  FavoriteItem,
+  Language,
+  Offer,
+  ProductItem,
+  Review,
+  Shop,
+} from '../types/parchi';
 import {
   getDiscountPercent,
   getPrimaryProductImageUrl,
   getProductImages,
   isShopOpenForOrders,
 } from '../utils/helpers';
+import {
+  computeSingleUnitDiscount,
+  getBestActiveOfferForProduct,
+} from '../utils/istTime';
+import { OfferCountdownBadge } from './OfferCountdownBadge';
+import { computeReviewSummary } from './ReviewsSection';
 
 interface ProductCardProps {
   lang: Language;
@@ -15,6 +37,17 @@ interface ProductCardProps {
   shop?: Shop;
   qty: number;
   showShopName?: boolean;
+  reviews?: Review[];
+  offers?: Offer[];
+  favorites?: FavoriteItem[];
+  onToggleFavorite?: (input: {
+    targetType: 'shop' | 'product';
+    shopId: string;
+    productId?: string;
+    title: string;
+    subtitle?: string;
+    imageUrl?: string;
+  }) => void;
   onInspect: (item: ProductItem, shop?: Shop) => void;
   onUpdateQty?: (item: ProductItem, delta: number, shop?: Shop) => void;
   onBuyNow?: (item: ProductItem, shop?: Shop) => void;
@@ -26,6 +59,10 @@ export function ProductCard({
   shop,
   qty,
   showShopName = true,
+  reviews = [],
+  offers = [],
+  favorites = [],
+  onToggleFavorite,
   onInspect,
   onUpdateQty,
   onBuyNow,
@@ -43,44 +80,97 @@ export function ProductCard({
   const shopOpen = shop ? isShopOpenForOrders(shop) : true;
   const canOrder = inStock && shopOpen;
   const discountPct = getDiscountPercent(item.price, item.mrp);
+  const parentShopId = shop?.id || item.shopId || '';
+  const bestOffer = getBestActiveOfferForProduct(
+    offers,
+    parentShopId,
+    item.id,
+    item.price
+  );
+  const offerSaving = bestOffer
+    ? computeSingleUnitDiscount(item.price, bestOffer)
+    : 0;
+  const effectivePrice = Math.max(0, item.price - offerSaving);
+  const strikePrice =
+    offerSaving > 0 ? item.price : discountPct > 0 && item.mrp ? item.mrp : 0;
+
+  const ratingSummary = computeReviewSummary(
+    reviews,
+    'product',
+    parentShopId,
+    item.id
+  );
+  const isFav = Boolean(
+    parentShopId &&
+      favorites.some(
+        (f) => f.id === buildFavoriteId('product', parentShopId, item.id)
+      )
+  );
 
   return (
     <article className="group flex h-full flex-col justify-between overflow-hidden rounded-2xl border border-stone-200/90 bg-white shadow-[0_2px_6px_rgba(17,28,22,0.04)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#14532d]/40 hover:shadow-[0_10px_22px_rgba(20,83,45,0.08)]">
       <div>
         {/* Uniform 4:3 Product Media */}
-        <button
-          type="button"
-          onClick={() => onInspect(item, shop)}
-          className="relative block aspect-[4/3] w-full overflow-hidden border-b border-stone-100 bg-[#f4f7f5] text-left focus:outline-none"
-        >
-          {primaryUrl && !imgBroken ? (
-            <img
-              src={primaryUrl}
-              alt={item.name}
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              onError={() => setImgBroken(true)}
-              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-            />
-          ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-3 text-[#14532d]/45">
-              {primaryUrl && imgBroken ? (
-                <ImageOff className="h-7 w-7" />
-              ) : (
-                <ShoppingBag className="h-7 w-7" />
-              )}
-              <span className="max-w-full truncate text-[11px] font-medium text-stone-500">
-                {item.unit}
-              </span>
-            </div>
-          )}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => onInspect(item, shop)}
+            className="relative block aspect-[4/3] w-full overflow-hidden border-b border-stone-100 bg-[#f4f7f5] text-left focus:outline-none"
+          >
+            {primaryUrl && !imgBroken ? (
+              <img
+                src={primaryUrl}
+                alt={item.name}
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() => setImgBroken(true)}
+                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+              />
+            ) : (
+              <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-3 text-[#14532d]/45">
+                {primaryUrl && imgBroken ? (
+                  <ImageOff className="h-7 w-7" />
+                ) : (
+                  <ShoppingBag className="h-7 w-7" />
+                )}
+                <span className="max-w-full truncate text-[11px] font-medium text-stone-500">
+                  {item.unit}
+                </span>
+              </div>
+            )}
 
-          {allImages.length > 1 && (
-            <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-white tabular-nums backdrop-blur-xs">
-              {tr.photosCount(allImages.length)}
-            </span>
+            {allImages.length > 1 && (
+              <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-white tabular-nums backdrop-blur-xs">
+                {tr.photosCount(allImages.length)}
+              </span>
+            )}
+          </button>
+
+          {onToggleFavorite && parentShopId && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleFavorite({
+                  targetType: 'product',
+                  shopId: parentShopId,
+                  productId: item.id,
+                  title: item.name,
+                  subtitle: `${item.unit} · ₹${item.price}${shop ? ` · ${shop.name}` : ''}`,
+                  imageUrl: primaryUrl || undefined,
+                });
+              }}
+              aria-label={isFav ? 'Remove from favorites' : 'Save to favorites'}
+              className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-stone-700 shadow-xs transition-transform hover:scale-105"
+            >
+              <Heart
+                className={`h-3.5 w-3.5 ${
+                  isFav ? 'fill-red-500 text-red-500' : 'text-stone-600'
+                }`}
+              />
+            </button>
           )}
-        </button>
+        </div>
 
         {/* Clean Metadata & Pricing */}
         <div className="p-3.5 pb-0">
@@ -101,10 +191,18 @@ export function ProductCard({
                   : tr.outOfStock}
             </span>
 
-            {(discountPct > 0 || item.offerLabel) && (
-              <span className="shrink-0 font-bold text-[#15803d]">
-                {discountPct > 0 ? tr.offPercent(discountPct) : item.offerLabel}
+            {ratingSummary.count > 0 ? (
+              <span className="inline-flex shrink-0 items-center gap-0.5 font-mono-nums font-bold text-amber-700">
+                <Star className="h-3 w-3 fill-amber-400 text-amber-500" />
+                <span>{ratingSummary.average.toFixed(1)}</span>
+                <span className="text-stone-400">({ratingSummary.count})</span>
               </span>
+            ) : (
+              (discountPct > 0 || item.offerLabel) && (
+                <span className="shrink-0 font-bold text-[#15803d]">
+                  {discountPct > 0 ? tr.offPercent(discountPct) : item.offerLabel}
+                </span>
+              )
             )}
           </div>
 
@@ -128,13 +226,19 @@ export function ProductCard({
             </p>
           )}
 
+          {bestOffer && (
+            <div className="mt-1.5">
+              <OfferCountdownBadge offer={bestOffer} lang={lang} compact />
+            </div>
+          )}
+
           <div className="mt-2 flex items-baseline gap-2">
             <span className="font-mono-nums text-base font-extrabold text-[#14532d]">
-              ₹{item.price}
+              ₹{effectivePrice}
             </span>
-            {discountPct > 0 && item.mrp && (
+            {strikePrice > effectivePrice && (
               <span className="font-mono-nums text-xs text-stone-400 line-through">
-                ₹{item.mrp}
+                ₹{strikePrice}
               </span>
             )}
           </div>
